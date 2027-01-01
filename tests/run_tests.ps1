@@ -44,7 +44,7 @@ try {
 
     Write-Output "PASS: SQL demo ran (see $demoOutputPath)"
 
-    foreach ($fixture in @('query_features', 'grouped_queries', 'nullable_rows')) {
+    foreach ($fixture in @('query_features', 'grouped_queries', 'nullable_rows', 'subqueries')) {
         $queryOutput = Get-Content -Raw -Path "tests/$fixture.sql" | & (Join-Path $projectRoot 'minisql.exe') $databasePath
         if ($LASTEXITCODE -ne 0) {
             throw "$fixture failed with exit code $LASTEXITCODE."

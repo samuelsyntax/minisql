@@ -7,7 +7,7 @@
  *   ALTER TABLE name RENAME [COLUMN col] TO name | ADD [COLUMN] col type
  *   INSERT INTO name [(col, ...)] VALUES (v, ...), ... | DEFAULT VALUES
  *   SELECT [DISTINCT] (* | result [AS alias], ...) FROM name [AS alias]
- *          [ [INNER | LEFT [OUTER]] JOIN name [AS alias] ON colref = colref ] [ WHERE expr ]
+ *          [ [INNER | CROSS | LEFT | RIGHT | FULL] JOIN source [ ON expr ] ] [ WHERE expr ]
  *          [ GROUP BY term, ... ] [ HAVING expr ]
  *          [ ORDER BY term [ASC | DESC] [NULLS FIRST | NULLS LAST], ... ]
  *          [ LIMIT n [ OFFSET n ] ]
@@ -18,10 +18,11 @@
  */
 #include "sql.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
-typedef struct { TokenList* tl; char* err; size_t errlen; } P;
+typedef struct { TokenList* tl; char* err; size_t errlen; Statement* owner; unsigned depth; } P;
 
 static Token* peek(P* p) { return &p->tl->tokens[p->tl->pos]; }
 static Token* next(P* p) { Token* t = peek(p); if (t->type != TK_EOF) p->tl->pos++; return t; }
@@ -54,6 +55,7 @@ static bool parse_value(P* p, Value* v) {
     memset(v, 0, sizeof *v);
     if (accept_kw(p, "NULL")) { v->is_null = true; return true; }
     if (t->type == TK_INT)    { v->is_int = true; v->i = t->ival; next(p); return true; }
+    if (t->type == TK_REAL)   { v->is_real = true; v->r = t->rval; next(p); return true; }
     if (t->type == TK_STRING) { v->is_int = false; snprintf(v->s, sizeof v->s, "%s", t->text); next(p); return true; }
     return fail(p, "syntax error: expected a number, string, or NULL");
 }
@@ -78,7 +80,32 @@ static int filter_node(Filter* filter, FilterOp op, int left, int right) {
 }
 
 static bool parse_query_expr(P* p, QueryExpr* expr);
+static bool parse_select(P* p, Statement* st);
+static bool parse_select_entry(P* p, Statement* st);
 static bool parse_or(P* p, Filter* filter, bool allow_aggregate, int* root);
+
+static Statement* new_query(P* p) {
+    Statement* query = calloc(1, sizeof *query);
+    if (query) {
+        query->allocations = p->owner->allocations;
+        p->owner->allocations = query;
+    }
+    return query;
+}
+
+static bool parse_subquery(P* p, Statement** out, bool enclosed) {
+    if (p->depth == 12) return fail(p, "subqueries are nested too deeply");
+    *out = new_query(p);
+    if (!*out) return fail(p, "not enough memory to parse subquery");
+    p->depth++;
+    bool ok = parse_select_entry(p, *out);
+    p->depth--;
+    return ok && (!enclosed || expect(p, TK_RPAREN, "')'"));
+}
+
+static bool starts_select(P* p) {
+    return is_kw(p, "SELECT") || is_kw(p, "WITH");
+}
 
 static bool append_filter_condition(P* p, Filter* filter, QueryExpr expr, CmpOp op,
                                     bool has_literal, int* root) {
@@ -94,13 +121,16 @@ static bool append_filter_condition(P* p, Filter* filter, QueryExpr expr, CmpOp 
 static bool parse_filter_term(P* p, Filter* filter, bool allow_aggregate, int* root) {
     bool negate = false;
     while (accept_kw(p, "NOT")) negate = !negate;
-    if (accept(p, TK_LPAREN)) {
+    if (accept_kw(p, "EXISTS")) {
+        if (!expect(p, TK_LPAREN, "'('") ||
+            !append_filter_condition(p, filter, (QueryExpr){0}, OP_EXISTS, false, root) ||
+            !parse_subquery(p, &filter->conditions[filter->nconditions - 1].subquery, true)) return false;
+    } else if (accept(p, TK_LPAREN)) {
         if (!parse_or(p, filter, allow_aggregate, root) || !expect(p, TK_RPAREN, "')'")) return false;
     } else {
         QueryExpr expr = {0};
-        if (allow_aggregate) {
-            if (!parse_query_expr(p, &expr)) return false;
-        } else if (!parse_colref(p, &expr.column)) return false;
+        if (!parse_query_expr(p, &expr)) return false;
+        if (!allow_aggregate && expr.aggregate) return fail(p, "aggregate is only allowed in HAVING");
 
         bool negated_operator = accept_kw(p, "NOT");
         if (accept_kw(p, "IS")) {
@@ -117,14 +147,19 @@ static bool parse_filter_term(P* p, Filter* filter, bool allow_aggregate, int* r
                 !append_filter_condition(p, filter, expr, OP_LE, true, &upper)) return false;
             *root = filter_node(filter, FILTER_AND, *root, upper);
         } else if (accept_kw(p, "IN")) {
-            if (!expect(p, TK_LPAREN, "'('") ||
-                !append_filter_condition(p, filter, expr, OP_EQ, true, root)) return false;
-            while (accept(p, TK_COMMA)) {
-                int term;
-                if (!append_filter_condition(p, filter, expr, OP_EQ, true, &term)) return false;
-                *root = filter_node(filter, FILTER_OR, *root, term);
+            if (!expect(p, TK_LPAREN, "'('")) return false;
+            if (starts_select(p)) {
+                if (!append_filter_condition(p, filter, expr, OP_IN_QUERY, false, root) ||
+                    !parse_subquery(p, &filter->conditions[filter->nconditions - 1].subquery, true)) return false;
+            } else {
+                if (!append_filter_condition(p, filter, expr, OP_EQ, true, root)) return false;
+                while (accept(p, TK_COMMA)) {
+                    int term;
+                    if (!append_filter_condition(p, filter, expr, OP_EQ, true, &term)) return false;
+                    *root = filter_node(filter, FILTER_OR, *root, term);
+                }
+                if (!expect(p, TK_RPAREN, "')'")) return false;
             }
-            if (!expect(p, TK_RPAREN, "')'")) return false;
         } else {
             if (negated_operator) return fail(p, "syntax error: expected LIKE, BETWEEN, or IN after NOT");
             CmpOp op;
@@ -135,7 +170,17 @@ static bool parse_filter_term(P* p, Filter* filter, bool allow_aggregate, int* r
                 default: return fail(p, "syntax error: expected a comparison operator");
             }
             next(p);
-            if (!append_filter_condition(p, filter, expr, op, true, root)) return false;
+            if (accept(p, TK_LPAREN)) {
+                if (!append_filter_condition(p, filter, expr, op, false, root) ||
+                    !parse_subquery(p, &filter->conditions[filter->nconditions - 1].subquery, true)) return false;
+            } else if ((peek(p)->type == TK_IDENT || peek(p)->type == TK_QUOTED_IDENT) && !is_kw(p, "NULL")) {
+                if (!append_filter_condition(p, filter, expr, op, false, root)) return false;
+                Condition* comparison = &filter->conditions[filter->nconditions - 1];
+                comparison->has_right_expr = true;
+                if (!parse_query_expr(p, &comparison->right_expr)) return false;
+                if (!allow_aggregate && comparison->right_expr.aggregate)
+                    return fail(p, "aggregate is only allowed in HAVING");
+            } else if (!append_filter_condition(p, filter, expr, op, true, root)) return false;
         }
         if (negated_operator) negate = !negate;
     }
@@ -173,6 +218,17 @@ const char* aggregate_name(Aggregate aggregate) {
 }
 
 static bool parse_query_expr(P* p, QueryExpr* expr) {
+    if (is_kw(p, "EXISTS") && p->tl->tokens[p->tl->pos + 1].type == TK_LPAREN) {
+        next(p);
+        next(p);
+        expr->exists = true;
+        return parse_subquery(p, &expr->scalar, true);
+    }
+    if (accept(p, TK_LPAREN)) return parse_subquery(p, &expr->scalar, true);
+    if (peek(p)->type == TK_INT || peek(p)->type == TK_REAL || peek(p)->type == TK_STRING || is_kw(p, "NULL")) {
+        expr->has_literal = true;
+        return parse_value(p, &expr->literal);
+    }
     if (peek(p)->type == TK_IDENT && p->tl->tokens[p->tl->pos + 1].type == TK_LPAREN) {
         for (Aggregate agg = AGG_COUNT; agg <= AGG_TOTAL; agg++) {
             if (is_kw(p, aggregate_name(agg))) { expr->aggregate = agg; break; }
@@ -183,7 +239,12 @@ static bool parse_query_expr(P* p, QueryExpr* expr) {
         expr->distinct = accept_kw(p, "DISTINCT");
         if (!expr->distinct) accept_kw(p, "ALL");
         expr->star = !expr->distinct && expr->aggregate == AGG_COUNT && accept(p, TK_STAR);
-        if (!expr->star && !parse_colref(p, &expr->column)) return false;
+        if (!expr->star) {
+            if (peek(p)->type == TK_INT || peek(p)->type == TK_REAL || peek(p)->type == TK_STRING || is_kw(p, "NULL")) {
+                expr->has_literal = true;
+                if (!parse_value(p, &expr->literal)) return false;
+            } else if (!parse_colref(p, &expr->column)) return false;
+        }
         return expect(p, TK_RPAREN, "')'");
     }
     return parse_colref(p, &expr->column);
@@ -237,6 +298,9 @@ static bool parse_column(P* p, Statement* st) {
     if (accept_kw(p, "INT") || accept_kw(p, "INTEGER")) {
         column->type = COL_INT;
         column->size = 8;
+    } else if (accept_kw(p, "REAL") || accept_kw(p, "FLOAT") || accept_kw(p, "DOUBLE")) {
+        column->type = COL_REAL;
+        column->size = sizeof(double);
     } else if (accept_kw(p, "TEXT")) {
         column->type = COL_TEXT;
         column->size = 32;
@@ -246,7 +310,7 @@ static bool parse_column(P* p, Statement* st) {
             column->size = (uint32_t)next(p)->ival;
             if (!expect(p, TK_RPAREN, "')'")) return false;
         }
-    } else return fail(p, "unknown column type (use INT or TEXT(n))");
+    } else return fail(p, "unknown column type (use INT, REAL, or TEXT(n))");
 
     uint8_t bit = (uint8_t)(1u << st->new_ncols);
     for (;;) {
@@ -276,8 +340,9 @@ static bool parse_create(P* p, Statement* st) {
         if (!expect_kw(p, "NOT") || !expect_kw(p, "EXISTS")) return false;
         st->if_not_exists = true;
     }
-    if (!parse_ident(p, st->table, sizeof st->table, "table name") || !expect(p, TK_LPAREN, "'('"))
-        return false;
+    if (!parse_ident(p, st->table, sizeof st->table, "table name")) return false;
+    if (accept_kw(p, "AS")) return parse_subquery(p, &st->create_query, false);
+    if (!expect(p, TK_LPAREN, "'('")) return false;
     do { if (!parse_column(p, st)) return false; } while (accept(p, TK_COMMA));
     return expect(p, TK_RPAREN, "')'");
 }
@@ -326,6 +391,7 @@ static bool parse_insert(P* p, Statement* st) {
         } while (accept(p, TK_COMMA));
         if (!expect(p, TK_RPAREN, "')'")) return false;
     }
+    if (starts_select(p)) return parse_subquery(p, &st->insert_query, false);
     if (!expect_kw(p, "VALUES")) return false;
     do {
         if (st->ninsert == MAX_INSERT_ROWS) return fail(p, "too many INSERT rows");
@@ -344,13 +410,22 @@ static bool parse_table_alias(P* p, char* alias) {
     if (accept_kw(p, "AS")) return parse_ident(p, alias, MAX_NAME_LEN, "table alias");
     if (peek(p)->type == TK_QUOTED_IDENT ||
         (peek(p)->type == TK_IDENT && !is_kw(p, "JOIN") && !is_kw(p, "INNER") &&
-         !is_kw(p, "LEFT") && !is_kw(p, "ON") && !is_kw(p, "WHERE") &&
-         !is_kw(p, "GROUP") && !is_kw(p, "HAVING") && !is_kw(p, "ORDER") && !is_kw(p, "LIMIT")))
+         !is_kw(p, "LEFT") && !is_kw(p, "RIGHT") && !is_kw(p, "FULL") && !is_kw(p, "CROSS") &&
+         !is_kw(p, "ON") && !is_kw(p, "WHERE") &&
+         !is_kw(p, "GROUP") && !is_kw(p, "HAVING") && !is_kw(p, "ORDER") && !is_kw(p, "LIMIT") &&
+         !is_kw(p, "UNION") && !is_kw(p, "INTERSECT") && !is_kw(p, "EXCEPT")))
         return parse_ident(p, alias, MAX_NAME_LEN, "table alias");
     return true;
 }
 
-static bool parse_select(P* p, Statement* st) {
+static bool parse_source(P* p, char* name, char* alias, Statement** subquery) {
+    if (accept(p, TK_LPAREN)) {
+        if (!parse_subquery(p, subquery, true)) return false;
+    } else if (!parse_ident(p, name, MAX_NAME_LEN, "table name")) return false;
+    return parse_table_alias(p, alias);
+}
+
+static bool parse_select_core(P* p, Statement* st) {
     st->type = ST_SELECT;
     st->select_distinct = accept_kw(p, "DISTINCT");
     if (!st->select_distinct) accept_kw(p, "ALL");
@@ -364,27 +439,76 @@ static bool parse_select(P* p, Statement* st) {
             if (accept_kw(p, "AS") && !parse_ident(p, item->alias, sizeof item->alias, "result alias")) return false;
         } while (accept(p, TK_COMMA));
     }
-    if (!expect_kw(p, "FROM")) return false;
-    if (!parse_ident(p, st->table, sizeof st->table, "table name") ||
-        !parse_table_alias(p, st->table_alias)) return false;
-    if (is_kw(p, "INNER") || is_kw(p, "LEFT") || is_kw(p, "JOIN")) {
-        st->left_join = accept_kw(p, "LEFT");
-        if (st->left_join) accept_kw(p, "OUTER");
-        else accept_kw(p, "INNER");
-        if (!expect_kw(p, "JOIN")) return false;
+    if (accept_kw(p, "FROM") && !parse_source(p, st->table, st->table_alias, &st->from_query)) return false;
+    bool comma_join = accept(p, TK_COMMA);
+    if (comma_join || is_kw(p, "INNER") || is_kw(p, "CROSS") || is_kw(p, "LEFT") ||
+        is_kw(p, "RIGHT") || is_kw(p, "FULL") || is_kw(p, "JOIN")) {
+        if (!comma_join) {
+            bool full = accept_kw(p, "FULL");
+            st->left_join = full || accept_kw(p, "LEFT");
+            st->right_join = full || accept_kw(p, "RIGHT");
+            if (st->left_join || st->right_join) accept_kw(p, "OUTER");
+            else if (!accept_kw(p, "INNER")) accept_kw(p, "CROSS");
+            if (!expect_kw(p, "JOIN")) return false;
+        }
         st->has_join = true;
-        if (!parse_ident(p, st->join_table, sizeof st->join_table, "table name") ||
-            !parse_table_alias(p, st->join_alias)) return false;
-        if (!expect_kw(p, "ON")) return false;
-        if (!parse_colref(p, &st->on_left)) return false;
-        if (!expect(p, TK_EQ, "'='")) return false;
-        if (!parse_colref(p, &st->on_right)) return false;
+        if (!st->table[0] && !st->from_query) return fail(p, "JOIN requires FROM");
+        if (!parse_source(p, st->join_table, st->join_alias, &st->join_query)) return false;
+        if (accept_kw(p, "ON") && !parse_or(p, &st->on, false, &st->on.root)) return false;
     }
     if (!parse_where(p, st)) return false;
     if (accept_kw(p, "GROUP") && !parse_terms(p, st->group, &st->ngroup, false)) return false;
     if (accept_kw(p, "HAVING") && !parse_or(p, &st->having, true, &st->having.root)) return false;
+    return true;
+}
+
+static bool parse_select(P* p, Statement* st) {
+    if (!parse_select_core(p, st)) return false;
+    Statement* tail = st;
+    for (;;) {
+        SetOp op;
+        if (accept_kw(p, "UNION")) op = accept_kw(p, "ALL") ? SET_UNION_ALL : SET_UNION;
+        else if (accept_kw(p, "INTERSECT")) op = SET_INTERSECT;
+        else if (accept_kw(p, "EXCEPT")) op = SET_EXCEPT;
+        else break;
+        if (!expect_kw(p, "SELECT")) return false;
+        tail->next_select = new_query(p);
+        if (!tail->next_select) return fail(p, "not enough memory to parse compound SELECT");
+        tail = tail->next_select;
+        tail->set_op = op;
+        if (!parse_select_core(p, tail)) return false;
+    }
     if (accept_kw(p, "ORDER") && !parse_terms(p, st->order, &st->norder, true)) return false;
     return parse_limit(p, st);
+}
+
+static bool parse_common_tables(P* p, Statement* st) {
+    if (accept_kw(p, "WITH")) {
+        if (accept_kw(p, "RECURSIVE")) return fail(p, "recursive common table expressions are not supported");
+        do {
+            if (st->nctes == MAX_CTES) return fail(p, "too many common table expressions");
+            CommonTable* cte = &st->ctes[st->nctes];
+            if (!parse_ident(p, cte->name, sizeof cte->name, "common table name")) return false;
+            for (uint32_t i = 0; i < st->nctes; i++)
+                if (!strcasecmp(st->ctes[i].name, cte->name)) return fail(p, "duplicate common table name");
+            st->nctes++;
+            if (accept(p, TK_LPAREN)) {
+                do {
+                    if (cte->ncolumns == MAX_RESULT_COLUMNS) return fail(p, "too many common table columns");
+                    char* name = cte->columns[cte->ncolumns++];
+                    if (!parse_ident(p, name, MAX_NAME_LEN, "column name")) return false;
+                } while (accept(p, TK_COMMA));
+                if (!expect(p, TK_RPAREN, "')'")) return false;
+            }
+            if (!expect_kw(p, "AS") || !expect(p, TK_LPAREN, "'('") ||
+                !parse_subquery(p, &cte->query, true)) return false;
+        } while (accept(p, TK_COMMA));
+    }
+    return true;
+}
+
+static bool parse_select_entry(P* p, Statement* st) {
+    return parse_common_tables(p, st) && expect_kw(p, "SELECT") && parse_select(p, st);
 }
 
 static bool parse_update(P* p, Statement* st) {
@@ -409,15 +533,23 @@ static bool parse_delete(P* p, Statement* st) {
 }
 
 bool parse_statement(TokenList* tl, Statement* st, char* err, size_t errlen) {
-    P p = { tl, err, errlen };
+    P p = { .tl = tl, .err = err, .errlen = errlen, .owner = st };
     memset(st, 0, sizeof *st);
     tl->pos = 0;
     bool ok;
-    if      (accept_kw(&p, "CREATE"))   ok = parse_create(&p, st);
+    if (is_kw(&p, "WITH")) {
+        if (!parse_common_tables(&p, st)) return false;
+        if      (accept_kw(&p, "SELECT")) ok = parse_select(&p, st);
+        else if (accept_kw(&p, "INSERT")) ok = parse_insert(&p, st);
+        else if (accept_kw(&p, "UPDATE")) ok = parse_update(&p, st);
+        else if (accept_kw(&p, "DELETE")) ok = parse_delete(&p, st);
+        else ok = fail(&p, "WITH must precede SELECT, INSERT, UPDATE, or DELETE");
+    }
+    else if (accept_kw(&p, "CREATE"))   ok = parse_create(&p, st);
     else if (accept_kw(&p, "DROP"))     ok = parse_drop(&p, st);
     else if (accept_kw(&p, "ALTER"))    ok = parse_alter(&p, st);
     else if (accept_kw(&p, "INSERT"))   ok = parse_insert(&p, st);
-    else if (accept_kw(&p, "SELECT"))   ok = parse_select(&p, st);
+    else if (starts_select(&p))         ok = parse_select_entry(&p, st);
     else if (accept_kw(&p, "UPDATE"))   ok = parse_update(&p, st);
     else if (accept_kw(&p, "DELETE"))   ok = parse_delete(&p, st);
     else if (accept_kw(&p, "BEGIN"))    { accept_kw(&p, "TRANSACTION"); st->type = ST_BEGIN;    ok = true; }
@@ -428,4 +560,12 @@ bool parse_statement(TokenList* tl, Statement* st, char* err, size_t errlen) {
     accept(&p, TK_SEMI);
     if (peek(&p)->type != TK_EOF) return fail(&p, "syntax error: unexpected text after end of statement");
     return true;
+}
+
+void free_statement_queries(Statement* st) {
+    while (st->allocations) {
+        Statement* child = st->allocations;
+        st->allocations = child->allocations;
+        free(child);
+    }
 }

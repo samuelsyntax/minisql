@@ -20,13 +20,14 @@
 /* ---------- Column / schema types ---------- */
 typedef enum {
     COL_INT  = 0,   /* 8-byte signed integer              */
-    COL_TEXT = 1    /* fixed-width, NUL-padded byte array */
+    COL_TEXT = 1,   /* fixed-width, NUL-padded byte array */
+    COL_REAL = 2    /* 8-byte floating-point number */
 } ColumnType;
 
 typedef struct {
     char        name[MAX_COL_NAME_LEN];
     ColumnType  type;
-    uint32_t    size;    /* 8 for INT, N for TEXT(N)        */
+    uint32_t    size;    /* 8 for INT and REAL, N for TEXT(N) */
     uint32_t    offset;  /* byte offset inside a row buffer */
 } ColumnDef;
 

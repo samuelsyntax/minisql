@@ -6,16 +6,18 @@ I built MiniSQL in C to learn how a database takes a SQL statement, finds the ri
 
 - Tables with signed 64-bit integers and fixed-width `TEXT(n)` columns.
 - `CREATE TABLE [IF NOT EXISTS]`, `DROP TABLE [IF EXISTS]`, table and column renames, and `ALTER TABLE ... ADD COLUMN`. Dropped tables release their pages for reuse.
-- Multi-row `INSERT`, `INSERT ... DEFAULT VALUES`, `SELECT`, `UPDATE`, and `DELETE`. Unspecified columns use their literal default or `NULL`.
+- Multi-row `INSERT`, `INSERT ... DEFAULT VALUES`, `INSERT ... SELECT`, and `CREATE TABLE ... AS SELECT`. Unspecified columns use their literal default or `NULL`.
 - Stored `NULL` values and single-column `NOT NULL` and `UNIQUE` constraints. Unique checks allow multiple `NULL` values and scan the table.
-- Two-table inner and left joins on equality, plus table and result aliases.
+- Two-table inner, left, right, full, and cross joins with aliases and `ON` filters.
+- Derived tables, nonrecursive common table expressions, and `UNION`, `UNION ALL`, `INTERSECT`, and `EXCEPT`.
+- Scalar subqueries and `IN` and `EXISTS` subqueries. These can reference columns from their enclosing query in result expressions and predicates.
 - `GROUP BY`, `HAVING`, and the aggregates `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, and `TOTAL`, including distinct arguments such as `COUNT(DISTINCT dept)`.
 - `DISTINCT`, multi-column `ORDER BY`, and `LIMIT` with `OFFSET`. Sort keys can use a column name or its position in the result and specify `NULLS FIRST` or `NULLS LAST`.
 - `WHERE` and `HAVING` filters with `AND`, `OR`, `NOT`, parentheses, `BETWEEN`, `IN`, `LIKE`, and `IS NULL`.
 - A page cache with 4 KiB pages, an on-disk catalog, and a B+ tree per table keyed by an internal row ID. Queries scan rows, and joins use nested loops.
 - `BEGIN`, `COMMIT`, and `ROLLBACK` using a journal that snapshots the database file.
 
-I kept the project small enough to follow from the shell to the storage layer. It uses its own database file format and supports up to eight tables, six columns per table, and 1,024 pages per database. I use it as a single-process learning project. Sorting, grouping, and deduplication buffer matching rows in memory. Stored columns use `INT` or fixed-width `TEXT`. Adding a column or upgrading an older table to store `NULL` uses temporary space to rewrite the table. Use this version to read and write databases that use the new storage features.
+I kept the project small enough to follow from the shell to the storage layer. It uses its own database file format and supports up to eight tables, six columns per table, and 1,024 pages per database. I use it as a single-process learning project. Sorting, grouping, and deduplication buffer matching rows in memory. Stored columns use `INT`, `REAL`, or fixed-width `TEXT`. Adding a column or upgrading an older table to store `NULL` uses temporary space to rewrite the table. Use this version to read and write databases that use the new storage features.
 
 ## Build and run
 
@@ -51,13 +53,18 @@ FROM students
 GROUP BY dept
 HAVING COUNT(*) >= 1
 ORDER BY student_count DESC, dept;
+
+WITH department_sizes AS (
+    SELECT dept, COUNT(*) AS student_count FROM students GROUP BY dept
+)
+SELECT dept FROM department_sizes WHERE student_count >= 1 ORDER BY dept;
 ```
 
 The first query returns `Ada`, and the count after the rollback is `1`.
 
 ## Tests
 
-Run `make test` on Linux or `mingw32-make test` on Windows. The suite runs randomized B+ tree insertions and deletions against an in-memory model and checks the SQL shell with [the demo](tests/demo.sql), [query cases](tests/query_features.sql), [grouped queries](tests/grouped_queries.sql), and [storage cases](tests/nullable_rows.sql).
+Run `make test` on Linux or `mingw32-make test` on Windows. The suite runs randomized B+ tree insertions and deletions against an in-memory model and checks the SQL shell with [the demo](tests/demo.sql), [query cases](tests/query_features.sql), [grouped queries](tests/grouped_queries.sql), [storage cases](tests/nullable_rows.sql), and [nested and compound queries](tests/subqueries.sql).
 
 ## Acknowledgments
 

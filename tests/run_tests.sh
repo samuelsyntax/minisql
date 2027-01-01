@@ -10,7 +10,7 @@ grep -Fqx "Transaction rolled back." /tmp/demo.out
 reopened_output=$(./minisql demo.db <<< 'SELECT * FROM students WHERE id = 2573;')
 grep -Fqx '2573 | Kept | YY' <<< "$reopened_output"
 echo "PASS: SQL demo ran (see /tmp/demo.out)"
-for fixture in query_features grouped_queries nullable_rows; do
+for fixture in query_features grouped_queries nullable_rows subqueries; do
     query_output=$(./minisql demo.db < "tests/$fixture.sql")
     diff --strip-trailing-cr -u "tests/$fixture.out" - <<< "$query_output"
     echo "PASS: $fixture"

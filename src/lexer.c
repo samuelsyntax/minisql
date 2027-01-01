@@ -5,9 +5,48 @@
 #include <string.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <math.h>
 
 static void seterr(char* err, size_t n, const char* msg) {
     snprintf(err, n, "%s", msg);
+}
+
+static bool starts_number(const char* text) {
+    if (*text == '+' || *text == '-') text++;
+    return isdigit((unsigned char)*text) || (*text == '.' && isdigit((unsigned char)text[1]));
+}
+
+static bool read_number(const char* text, const char** end, Token* token) {
+    const char* after = text;
+    if (*after == '+' || *after == '-') after++;
+    while (isdigit((unsigned char)*after)) after++;
+    bool real = *after == '.';
+    if (real) {
+        after++;
+        while (isdigit((unsigned char)*after)) after++;
+    }
+    if (*after == 'e' || *after == 'E') {
+        const char* exponent = after + 1;
+        if (*exponent == '+' || *exponent == '-') exponent++;
+        if (!isdigit((unsigned char)*exponent)) return false;
+        do { exponent++; } while (isdigit((unsigned char)*exponent));
+        after = exponent;
+        real = true;
+    }
+    char* parsed;
+    errno = 0;
+    if (real) {
+        token->rval = strtod(text, &parsed);
+        if (!isfinite(token->rval)) return false;
+        token->type = TK_REAL;
+    } else {
+        token->ival = strtoll(text, &parsed, 10);
+        if (errno) return false;
+        token->type = TK_INT;
+    }
+    if (parsed != after) return false;
+    *end = after;
+    return true;
 }
 
 bool lex(const char* s, TokenList* out, char* err, size_t errlen) {
@@ -26,14 +65,10 @@ bool lex(const char* s, TokenList* out, char* err, size_t errlen) {
             size_t n = 0;
             while ((isalnum((unsigned char)s[i]) || s[i] == '_') && n < MAX_TEXT_LEN) t->text[n++] = s[i++];
             t->type = TK_IDENT;
-        } else if (isdigit((unsigned char)c) ||
-                   ((c == '-' || c == '+') && isdigit((unsigned char)s[i + 1]))) {
-            char* end;
-            errno = 0;
-            t->ival = strtoll(s + i, &end, 10);
-            if (errno) { seterr(err, errlen, "integer out of range"); return false; }
+        } else if (starts_number(s + i)) {
+            const char* end;
+            if (!read_number(s + i, &end, t)) { seterr(err, errlen, "invalid or out-of-range numeric literal"); return false; }
             i = (size_t)(end - s);
-            t->type = TK_INT;
         } else if (c == '\'' || c == '"' || c == '[') {
             char close = c == '[' ? ']' : c;
             i++;

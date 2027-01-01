@@ -12,17 +12,19 @@
 
 static void print_help(void) {
     printf("MiniSQL commands:\n"
-           "  CREATE TABLE [IF NOT EXISTS] t (id INT NOT NULL, name TEXT(30) UNIQUE, ...);\n"
+           "  CREATE TABLE [IF NOT EXISTS] t (id INT NOT NULL, score REAL, ...);\n"
+           "  CREATE TABLE t AS SELECT ...;\n"
            "  DROP TABLE [IF EXISTS] t;\n"
            "  ALTER TABLE t ADD COLUMN name TEXT(30) DEFAULT 'Unknown';\n"
            "  ALTER TABLE t RENAME TO u;   ALTER TABLE t RENAME COLUMN id TO code;\n"
            "  INSERT INTO t [(id, name)] VALUES (1, 'Ada'), (2, NULL);\n"
            "  Omitted columns use their literal DEFAULT or NULL.\n"
-           "  SELECT [DISTINCT] columns FROM t [[LEFT] JOIN u ON t.a = u.b]\n"
+           "  SELECT [DISTINCT] columns FROM t [[LEFT | RIGHT | FULL | CROSS] JOIN u [ON condition]]\n"
            "      [WHERE condition] [GROUP BY col, ...] [HAVING condition]\n"
            "      [ORDER BY col [ASC | DESC], ...] [LIMIT n [OFFSET n]];\n"
            "  Aggregates: COUNT, SUM, AVG, MIN, MAX, TOTAL.\n"
            "  Filters: AND, OR, NOT, IS [NOT] NULL, LIKE, BETWEEN, IN, and parentheses.\n"
+           "  Queries support subqueries, WITH, UNION, INTERSECT, and EXCEPT.\n"
            "  UPDATE t SET col = v [, ...] [WHERE ...];   DELETE FROM t [WHERE ...];\n"
            "  BEGIN; COMMIT; ROLLBACK;\n"
            "Meta commands:  .tables   .schema [table]   .help   .exit\n");
@@ -49,6 +51,12 @@ static void print_default(const ColumnDef* column, const char* row) {
         int64_t number;
         memcpy(&number, value, sizeof number);
         printf("%lld", (long long)number);
+    } else if (column->type == COL_REAL) {
+        double number;
+        char repr[48];
+        memcpy(&number, value, sizeof number);
+        snprintf(repr, sizeof repr, "%.15g", number);
+        printf("%s%s", repr, strpbrk(repr, ".eE") ? "" : ".0");
     } else {
         putchar('\'');
         for (uint32_t i = 0; i < column->size && value[i]; i++) {
@@ -69,7 +77,9 @@ static void print_schema(Database* db, TableCatalogEntry* e) {
         const ColumnDef* c = &e->columns[i];
         if (i) printf(", ");
         print_identifier(c->name);
-        if (c->type == COL_INT) printf(" INT"); else printf(" TEXT(%u)", c->size);
+        if (c->type == COL_INT) printf(" INT");
+        else if (c->type == COL_REAL) printf(" REAL");
+        else printf(" TEXT(%u)", c->size);
         if (e->not_null & (1u << i)) printf(" NOT NULL");
         if (unique & (1u << i)) printf(" UNIQUE");
         if (!table_column_is_null(e, defaults, i)) print_default(c, defaults);
@@ -112,11 +122,12 @@ static void run_statement(Database* db, char* sql, size_t length, bool overflow)
     sql[length] = '\0';
     char err[128] = "";
     TokenList* tl = malloc(sizeof *tl);
-    Statement* st = malloc(sizeof *st);
+    Statement* st = calloc(1, sizeof *st);
     if (!tl || !st) printf("Error: not enough memory to parse statement\n");
     else if (!lex(sql, tl, err, sizeof err) || !parse_statement(tl, st, err, sizeof err))
         printf("Error: %s\n", err);
     else execute_statement(db, st);
+    if (st) free_statement_queries(st);
     free(tl);
     free(st);
 }
