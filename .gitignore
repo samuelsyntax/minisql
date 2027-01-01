@@ -1,0 +1,4 @@
+/minisql
+/minisql.exe
+*.db
+*.db-journal
