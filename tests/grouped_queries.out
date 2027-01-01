@@ -1,0 +1,83 @@
+Table 'teams' created.
+Table 'scores' created.
+3 rows inserted.
+4 rows inserted.
+Error: column 'points' expects an INT value
+team | n | points
+---------+----------+---------
+Beta | 2 | 8
+(1 row)
+name | COUNT(points) | COUNT(*) | SUM(points) | AVG(points) | MIN(points) | MAX(points) | TOTAL(points)
+---------+----------+----------+----------+----------+----------+----------+---------
+Alpha | 2 | 2 | 30 | 15.0 | 10 | 20 | 30.0
+Beta | 2 | 2 | 8 | 4.0 | -3 | 11 | 8.0
+Gamma | 0 | 1 | NULL | NULL | NULL | NULL | 0.0
+(3 rows)
+name | points
+---------+---------
+Alpha | 20
+Beta | -3
+Beta | 11
+(3 rows)
+name
+--------
+Gamma
+(1 row)
+name | name
+---------+---------
+Beta | Beta
+(1 row)
+name
+--------
+Alpha
+Beta
+Gamma
+(3 rows)
+n
+--------
+2
+(1 row)
+SUM(points) | AVG(points) | MIN(points) | MAX(points) | TOTAL(points) | COUNT(points)
+---------+----------+----------+----------+----------+---------
+NULL | NULL | NULL | NULL | 0.0 | 0
+(1 row)
+n
+--------
+(0 rows)
+name
+--------
+Alpha
+Gamma
+(2 rows)
+name
+--------
+Alpha
+Beta
+(2 rows)
+name
+--------
+Beta
+(1 row)
+name
+--------
+Gamma
+(1 row)
+MIN(name) | MAX(name)
+---------+---------
+Alpha | Gamma
+(1 row)
+name | MAX(id)
+---------+---------
+Gamma | 3
+(1 row)
+2 rows inserted.
+Error: integer overflow in SUM
+Column renamed to 'value'.
+Table renamed to 'results'.
+Transaction started.
+Table renamed to 'temporary'.
+Transaction rolled back.
+highest
+--------
+20
+(1 row)

@@ -12,11 +12,14 @@
 
 static void print_help(void) {
     printf("MiniSQL commands:\n"
-           "  CREATE TABLE t (id INT, name TEXT(30), ...);\n"
-           "  INSERT INTO t VALUES (1, 'Ada');\n"
-           "  SELECT [DISTINCT] * | COUNT(*) | col, t.col FROM t [JOIN u ON t.a = u.b]\n"
-           "      [WHERE condition] [ORDER BY col [ASC | DESC], ...] [LIMIT n [OFFSET n]];\n"
-           "  WHERE supports AND, OR, and parentheses.\n"
+           "  CREATE TABLE [IF NOT EXISTS] t (id INT, name TEXT(30), ...);\n"
+           "  ALTER TABLE t RENAME TO u;   ALTER TABLE t RENAME COLUMN id TO code;\n"
+           "  INSERT INTO t [(id, name)] VALUES (1, 'Ada'), (2, 'Tunde');\n"
+           "  SELECT [DISTINCT] columns FROM t [[LEFT] JOIN u ON t.a = u.b]\n"
+           "      [WHERE condition] [GROUP BY col, ...] [HAVING condition]\n"
+           "      [ORDER BY col [ASC | DESC], ...] [LIMIT n [OFFSET n]];\n"
+           "  Aggregates: COUNT, SUM, AVG, MIN, MAX, TOTAL.\n"
+           "  Filters: AND, OR, NOT, IS [NOT] NULL, LIKE, BETWEEN, IN, and parentheses.\n"
            "  UPDATE t SET col = v [, ...] [WHERE ...];   DELETE FROM t [WHERE ...];\n"
            "  BEGIN; COMMIT; ROLLBACK;\n"
            "Meta commands:  .tables   .schema [table]   .help   .exit\n");

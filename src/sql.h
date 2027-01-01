@@ -32,29 +32,54 @@ typedef struct { bool is_int; int64_t i; char s[MAX_TEXT_LEN + 1]; } Value;
 typedef struct {
     bool has_table;
     char table[MAX_NAME_LEN];
-    char col[MAX_COL_NAME_LEN];
+    char col[MAX_NAME_LEN];
 } ColRef;
 
-typedef enum { OP_EQ, OP_NE, OP_LT, OP_GT, OP_LE, OP_GE } CmpOp;
-typedef struct { ColRef left; CmpOp op; Value rhs; } Condition;
-
-#define MAX_CONDS 8
-#define MAX_WHERE_NODES (MAX_CONDS * 2 - 1)
+#define MAX_CONDS 32
+#define MAX_FILTER_NODES (MAX_CONDS * 2 - 1)
 #define MAX_RESULT_COLUMNS (MAX_COLUMNS * 2)
 
-typedef enum { WHERE_CMP, WHERE_AND, WHERE_OR } WhereOp;
-typedef struct { WhereOp op; int left, right; } WhereNode;
+typedef enum { AGG_NONE, AGG_COUNT, AGG_SUM, AGG_AVG, AGG_MIN, AGG_MAX, AGG_TOTAL } Aggregate;
 
 typedef struct {
     ColRef column;
-    int64_t position;                   /* 1-based SELECT column, or 0 for a name */
+    Aggregate aggregate;
+    bool star;
+} QueryExpr;
+
+typedef enum { OP_EQ, OP_NE, OP_LT, OP_GT, OP_LE, OP_GE, OP_IS_NULL, OP_NOT_NULL, OP_LIKE } CmpOp;
+typedef struct { QueryExpr left; CmpOp op; Value rhs; } Condition;
+typedef enum { FILTER_CMP, FILTER_AND, FILTER_OR } FilterOp;
+typedef struct { FilterOp op; int left, right; bool negate; } FilterNode;
+
+typedef struct {
+    Condition conditions[MAX_CONDS];
+    uint32_t nconditions;
+    FilterNode nodes[MAX_FILTER_NODES];
+    int nnodes, root;
+} Filter;
+
+typedef struct {
+    QueryExpr expr;
+    char alias[MAX_NAME_LEN];
+} SelectItem;
+
+typedef struct {
+    QueryExpr expr;
+    int64_t position;                   /* 1-based SELECT result position */
     bool descending;
 } OrderTerm;
 
 typedef enum {
-    ST_CREATE, ST_INSERT, ST_SELECT, ST_UPDATE, ST_DELETE,
+    ST_CREATE, ST_ALTER_RENAME, ST_INSERT, ST_SELECT, ST_UPDATE, ST_DELETE,
     ST_BEGIN, ST_COMMIT, ST_ROLLBACK
 } StmtType;
+
+#define MAX_INSERT_ROWS ((MAX_TOKENS - 1) / 4)
+typedef struct {
+    Value values[MAX_COLUMNS];
+    uint32_t size;
+} InsertRow;
 
 typedef struct {
     StmtType type;
@@ -63,20 +88,32 @@ typedef struct {
     /* CREATE TABLE */
     ColumnDef  new_cols[MAX_COLUMNS];
     uint32_t   new_ncols;
+    bool       if_not_exists;
+
+    /* ALTER TABLE RENAME */
+    char       rename_column[MAX_COL_NAME_LEN];
+    char       rename_to[MAX_NAME_LEN];
 
     /* INSERT */
-    Value      values[MAX_COLUMNS];
-    uint32_t   nvalues;
+    char       insert_columns[MAX_COLUMNS][MAX_COL_NAME_LEN];
+    uint32_t   ninsert_columns;
+    InsertRow  insert_rows[MAX_INSERT_ROWS];
+    uint32_t   ninsert;
 
     /* SELECT */
     bool       select_star;
-    bool       select_count;          /* SELECT COUNT(*) */
     bool       select_distinct;
-    ColRef     select_cols[MAX_RESULT_COLUMNS];
+    SelectItem select_items[MAX_RESULT_COLUMNS];
     uint32_t   nselect;
     bool       has_join;
+    bool       left_join;
+    char       table_alias[MAX_NAME_LEN];
     char       join_table[MAX_NAME_LEN];
+    char       join_alias[MAX_NAME_LEN];
     ColRef     on_left, on_right;
+    OrderTerm  group[MAX_RESULT_COLUMNS];
+    uint32_t   ngroup;
+    Filter     having;
     OrderTerm  order[MAX_RESULT_COLUMNS];
     uint32_t   norder;
     bool       has_limit;
@@ -88,14 +125,10 @@ typedef struct {
     Value      set_vals[MAX_COLUMNS];
     uint32_t   nsets;
 
-    /* WHERE expression tree. Comparison nodes index conds through left. */
-    Condition  conds[MAX_CONDS];
-    uint32_t   nconds;
-    WhereNode  where_nodes[MAX_WHERE_NODES];
-    int        nwhere;
-    int        where_root;
+    Filter     where;
 } Statement;
 
 bool parse_statement(TokenList* tl, Statement* st, char* err, size_t errlen);
+const char* aggregate_name(Aggregate aggregate);
 
 #endif
