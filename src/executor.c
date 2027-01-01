@@ -41,20 +41,38 @@ static int64_t get_int(const TableCatalogEntry* e, const char* row, int c) {
     int64_t v; memcpy(&v, row + e->columns[c].offset, sizeof v); return v;
 }
 
-static void put_value(const TableCatalogEntry* e, char* row, int c, const Value* v) {
-    const ColumnDef* col = &e->columns[c];
-    if (col->type == COL_INT) memcpy(row + col->offset, &v->i, sizeof(int64_t));
-    else { memset(row + col->offset, 0, col->size); memcpy(row + col->offset, v->s, strlen(v->s)); }
+static void write_column_payload(const ColumnDef* col, char* bytes, const Value* value) {
+    if (value->is_null) memset(bytes, 0, col->size);
+    else if (col->type == COL_INT) memcpy(bytes, &value->i, sizeof value->i);
+    else { memset(bytes, 0, col->size); memcpy(bytes, value->s, strlen(value->s)); }
 }
 
-static bool check_value(const TableCatalogEntry* e, int c, const Value* v, char* err, size_t el) {
+static void put_value(const TableCatalogEntry* e, char* row, int c, const Value* v) {
     const ColumnDef* col = &e->columns[c];
+    if (table_has_null_bitmap(e)) {
+        uint8_t* bitmap = (uint8_t*)row + e->row_size - 1;
+        uint8_t bit = (uint8_t)(1u << c);
+        if (v->is_null) *bitmap |= bit;
+        else *bitmap &= (uint8_t)~bit;
+    }
+    write_column_payload(col, row + col->offset, v);
+}
+
+static bool check_column_type(const ColumnDef* col, const Value* v, char* err, size_t el) {
     if (col->type == COL_INT && !v->is_int) { snprintf(err, el, "column '%s' expects an INT value", col->name); return false; }
     if (col->type == COL_TEXT && v->is_int) { snprintf(err, el, "column '%s' expects a 'text' value", col->name); return false; }
     if (col->type == COL_TEXT && strlen(v->s) > col->size) {
         snprintf(err, el, "value too long for column '%s' (max %u characters)", col->name, col->size); return false;
     }
     return true;
+}
+
+static bool check_value(const TableCatalogEntry* e, int c, const Value* v, char* err, size_t el) {
+    const ColumnDef* col = &e->columns[c];
+    if (!v->is_null) return check_column_type(col, v, err, el);
+    if (!(e->not_null & (1u << c))) return true;
+    snprintf(err, el, "NOT NULL constraint failed: %s.%s", e->name, col->name);
+    return false;
 }
 
 typedef enum { CELL_NULL, CELL_INT, CELL_REAL, CELL_TEXT } CellType;
@@ -68,13 +86,28 @@ typedef struct {
 } Cell;
 
 static Cell read_cell(TableCatalogEntry* const* tabs, const char* const* rows, Resolved r) {
-    if (!rows[r.t]) return (Cell){0};
-    const ColumnDef* column = &tabs[r.t]->columns[r.c];
+    const TableCatalogEntry* table = tabs[r.t];
+    if (table_column_is_null(table, rows[r.t], (uint32_t)r.c)) return (Cell){0};
+    const ColumnDef* column = &table->columns[r.c];
     if (column->type == COL_INT)
         return (Cell){ .type = CELL_INT, .integer = get_int(tabs[r.t], rows[r.t], r.c) };
     const char* data = rows[r.t] + column->offset;
     const char* end = memchr(data, '\0', column->size);
     return (Cell){ .type = CELL_TEXT, .text = { data, end ? (size_t)(end - data) : column->size } };
+}
+
+static Cell literal_cell(const Value* value) {
+    Cell cell = {0};
+    if (value->is_null) return cell;
+    if (value->is_int) {
+        cell.type = CELL_INT;
+        cell.integer = value->i;
+    } else {
+        cell.type = CELL_TEXT;
+        cell.text.data = value->s;
+        cell.text.size = strlen(value->s);
+    }
+    return cell;
 }
 
 static int compare_values(Cell a, Cell b) {
@@ -116,7 +149,8 @@ static bool resolve_conds(const Filter* filter, TableCatalogEntry** tabs, const 
     for (uint32_t i = 0; i < filter->nconditions; i++) {
         const Condition* condition = &filter->conditions[i];
         if (!resolve(&condition->left.column, tabs, names, ntabs, &rc->r[i], err, el)) return false;
-        if (condition->op == OP_IS_NULL || condition->op == OP_NOT_NULL || condition->op == OP_LIKE) continue;
+        if (condition->op == OP_IS_NULL || condition->op == OP_NOT_NULL ||
+            condition->op == OP_LIKE || condition->rhs.is_null) continue;
         if (!check_value(tabs[rc->r[i].t], rc->r[i].c, &condition->rhs, err, el)) {
             /* a literal longer than the column is legal in a comparison; only type matters */
             const ColumnDef* col = &tabs[rc->r[i].t]->columns[rc->r[i].c];
@@ -184,6 +218,7 @@ static Truth test_condition(const Condition* condition, Cell left) {
     if (!left.type) return UNKNOWN_VALUE;
 
     const Value* rhs = &condition->rhs;
+    if (rhs->is_null) return UNKNOWN_VALUE;
     if (condition->op == OP_LIKE) {
         char number[48];
         if (left.type != CELL_TEXT) {
@@ -193,16 +228,7 @@ static Truth test_condition(const Condition* condition, Cell left) {
         }
         return like_pattern(left.text.data, left.text.size, rhs->s) ? TRUE_VALUE : FALSE_VALUE;
     }
-    Cell right = {0};
-    if (rhs->is_int) {
-        right.type = CELL_INT;
-        right.integer = rhs->i;
-    } else {
-        right.type = CELL_TEXT;
-        right.text.data = rhs->s;
-        right.text.size = strlen(rhs->s);
-    }
-    return compare_truth(condition->op, compare_values(left, right));
+    return compare_truth(condition->op, compare_values(left, literal_cell(rhs)));
 }
 
 static Truth eval_filter(const Filter* filter, const Truth* comparisons, int index) {
@@ -236,7 +262,7 @@ static void print_row(TableCatalogEntry** tabs, const Resolved* cols, int ncols,
     printf("\n");
 }
 
-typedef struct { Resolved column; bool descending; int computed; } SortKey;
+typedef struct { Resolved column; bool descending; int computed; NullOrder nulls; } SortKey;
 
 typedef struct {
     TableCatalogEntry** tabs;
@@ -276,9 +302,14 @@ static int compare_keys(const ResultRow* a, const ResultRow* b) {
     for (uint32_t i = 0; i < order->nkeys; i++) {
         SortKey key = order->keys[i];
         Resolved col = key.column;
-        int cmp;
-        if (key.computed) cmp = compare_values(a->values[key.computed - 1], b->values[key.computed - 1]);
-        else cmp = compare_values(read_cell(order->tabs, a->rows, col), read_cell(order->tabs, b->rows, col));
+        Cell left = key.computed ? a->values[key.computed - 1] : read_cell(order->tabs, a->rows, col);
+        Cell right = key.computed ? b->values[key.computed - 1] : read_cell(order->tabs, b->rows, col);
+        bool left_null = left.type == CELL_NULL, right_null = right.type == CELL_NULL;
+        if (key.nulls && left_null != right_null) {
+            bool left_first = left_null == (key.nulls == NULLS_FIRST);
+            return left_first ? -1 : 1;
+        }
+        int cmp = compare_values(left, right);
         if (cmp) return key.descending ? (cmp < 0 ? 1 : -1) : cmp;
     }
     return 0;
@@ -300,7 +331,8 @@ static void sort_results(ResultBuffer* buffer) {
 static void deduplicate_results(ResultBuffer* buffer, ResultOrder* order, const Resolved* cols, int ncols,
                                 bool computed) {
     SortKey keys[MAX_RESULT_COLUMNS];
-    for (int i = 0; i < ncols; i++) keys[i] = (SortKey){ cols[i], false, computed ? i + 1 : 0 };
+    for (int i = 0; i < ncols; i++)
+        keys[i] = (SortKey){ .column = cols[i], .computed = computed ? i + 1 : 0 };
     ResultOrder saved = *order;
     order->keys = keys;
     order->nkeys = (uint32_t)ncols;
@@ -325,10 +357,34 @@ static void free_results(ResultBuffer* buffer) {
 static void exec_create(Database* db, Statement* st) {
     char err[128];
     if (st->if_not_exists && db_find_table(db, st->table)) return;
-    if (db_create_table(db, st->table, st->new_cols, st->new_ncols, err, sizeof err)) {
-        db_autocommit(db);
-        printf("Table '%s' created.\n", st->table);
-    } else printf("Error: %s\n", err);
+    for (uint32_t i = 0; i < st->new_ncols; i++) {
+        if (!st->new_defaults[i].is_null &&
+            !check_column_type(&st->new_cols[i], &st->new_defaults[i], err, sizeof err)) {
+            printf("Error: invalid default: %s\n", err);
+            return;
+        }
+    }
+    TableCatalogEntry* table = db_create_table(db, st->table, st->new_cols, st->new_ncols,
+                                              st->new_not_null, st->new_unique, st->has_defaults, err, sizeof err);
+    if (!table) { printf("Error: %s\n", err); return; }
+    if (table->defaults_page) {
+        char* defaults = pager_get_page(db->pager, table->defaults_page);
+        for (uint32_t i = 0; i < table->num_columns; i++)
+            put_value(table, defaults, (int)i, &st->new_defaults[i]);
+    }
+    db_autocommit(db);
+    printf("Table '%s' created.\n", st->table);
+}
+
+static void exec_drop(Database* db, const Statement* st) {
+    TableCatalogEntry* table = db_find_table(db, st->table);
+    if (!table) {
+        if (!st->if_exists) printf("Error: no such table: %s\n", st->table);
+        return;
+    }
+    db_drop_table(db, table);
+    db_autocommit(db);
+    printf("Table '%s' dropped.\n", st->table);
 }
 
 static void exec_rename(Database* db, const Statement* st) {
@@ -352,6 +408,80 @@ static void exec_rename(Database* db, const Statement* st) {
     printf("Column renamed to '%s'.\n", name);
 }
 
+static bool finish_write(Database* db, bool implicit_transaction) {
+    if (implicit_transaction) {
+        char err[128];
+        if (!db_commit(db, err, sizeof err)) { printf("Error: %s\n", err); return false; }
+    } else db_autocommit(db);
+    return true;
+}
+
+static void exec_add_column(Database* db, const Statement* st) {
+    TableCatalogEntry* table = db_find_table(db, st->table);
+    if (!table) { printf("Error: no such table: %s\n", st->table); return; }
+    const ColumnDef* column = &st->new_cols[0];
+    const Value* value = &st->new_defaults[0];
+    char err[128], bytes[MAX_TEXT_LEN];
+    const char* default_bytes = NULL;
+    if (!value->is_null) {
+        if (!check_column_type(column, value, err, sizeof err)) {
+            printf("Error: invalid default: %s\n", err);
+            return;
+        }
+        write_column_payload(column, bytes, value);
+        default_bytes = bytes;
+    }
+    bool implicit_transaction;
+    if (!db_add_column(db, table, *column, st->new_not_null != 0, default_bytes,
+                       &implicit_transaction, err, sizeof err)) {
+        printf("Error: %s\n", err);
+        return;
+    }
+    if (finish_write(db, implicit_transaction))
+        printf("Column '%s' added to '%s'.\n", column->name, table->name);
+}
+
+static int unique_conflict(TableCatalogEntry* table, uint8_t mask, const char* existing,
+                           const Cell* values) {
+    TableCatalogEntry* tabs[1] = { table };
+    const char* rows[1] = { existing };
+    for (uint32_t col = 0; col < table->num_columns; col++) {
+        if (!(mask & (1u << col)) || !values[col].type) continue;
+        Cell other = read_cell(tabs, rows, (Resolved){ 0, (int)col });
+        if (other.type && compare_values(values[col], other) == 0) return (int)col;
+    }
+    return -1;
+}
+
+static int insert_unique_conflict(Table* tree, TableCatalogEntry* table, uint8_t mask,
+                                  const char* batch, uint32_t size) {
+    if (!mask) return -1;
+    TableCatalogEntry* tabs[1] = { table };
+    for (uint32_t i = 0; i < size; i++) {
+        const char* rows[1] = { batch + i * table->row_size };
+        Cell values[MAX_COLUMNS];
+        for (uint32_t c = 0; c < table->num_columns; c++)
+            values[c] = read_cell(tabs, rows, (Resolved){ 0, (int)c });
+        for (uint32_t j = 0; j < i; j++) {
+            int conflict = unique_conflict(table, mask, batch + j * table->row_size, values);
+            if (conflict >= 0) return conflict;
+        }
+        Cursor* cursor = table_start(tree);
+        int conflict = -1;
+        while (!cursor->end_of_table && conflict < 0) {
+            conflict = unique_conflict(table, mask, cursor_value(cursor), values);
+            cursor_advance(cursor);
+        }
+        free(cursor);
+        if (conflict >= 0) return conflict;
+    }
+    return -1;
+}
+
+static void print_unique_error(const TableCatalogEntry* table, int col) {
+    printf("Error: UNIQUE constraint failed: %s.%s\n", table->name, table->columns[col].name);
+}
+
 static void exec_insert(Database* db, Statement* st) {
     char err[128];
     TableCatalogEntry* e = db_find_table(db, st->table);
@@ -359,28 +489,38 @@ static void exec_insert(Database* db, Statement* st) {
 
     int columns[MAX_COLUMNS];
     bool used[MAX_COLUMNS] = {0};
-    if (st->ninsert_columns && st->ninsert_columns != e->num_columns) {
-        printf("Error: INSERT column list must include all %u columns of '%s'\n", e->num_columns, e->name);
-        return;
-    }
-    for (uint32_t i = 0; i < e->num_columns; i++) {
+    uint32_t ninputs = st->ninsert_columns ? st->ninsert_columns : e->num_columns;
+    if (st->default_values) ninputs = 0;
+    for (uint32_t i = 0; i < ninputs; i++) {
         int column = st->ninsert_columns ? db_column_index(e, st->insert_columns[i]) : (int)i;
         if (column < 0) { printf("Error: no such column: %s\n", st->insert_columns[i]); return; }
         if (used[column]) { printf("Error: duplicate INSERT column: %s\n", st->insert_columns[i]); return; }
         used[column] = true;
         columns[i] = column;
     }
-    for (uint32_t n = 0; n < st->ninsert; n++) {
-        const InsertRow* row = &st->insert_rows[n];
-        if (row->size != e->num_columns) {
-            printf("Error: table '%s' has %u columns but %u values were supplied\n", e->name, e->num_columns, row->size);
+    bool uses_null = false;
+    const char* defaults = e->defaults_page ? pager_get_page(db->pager, e->defaults_page) : NULL;
+    const Value default_value = { .is_null = true };
+    for (uint32_t i = 0; i < e->num_columns; i++) {
+        if (used[i] || !table_column_is_null(e, defaults, i)) continue;
+        uses_null = true;
+        if (!check_value(e, (int)i, &default_value, err, sizeof err)) {
+            printf("Error: %s\n", err);
             return;
         }
-        for (uint32_t i = 0; i < e->num_columns; i++) {
+    }
+    for (uint32_t n = 0; n < st->ninsert; n++) {
+        const InsertRow* row = &st->insert_rows[n];
+        if (row->size != ninputs) {
+            printf("Error: INSERT into '%s' expects %u values, got %u\n", e->name, ninputs, row->size);
+            return;
+        }
+        for (uint32_t i = 0; i < ninputs; i++) {
             if (!check_value(e, columns[i], &row->values[i], err, sizeof err)) {
                 printf("Error: %s\n", err);
                 return;
             }
+            uses_null |= row->values[i].is_null;
         }
     }
     if (e->next_rowid > (uint64_t)INT64_MAX - (st->ninsert - 1)) {
@@ -388,26 +528,60 @@ static void exec_insert(Database* db, Statement* st) {
         return;
     }
 
-    char bytes[MAX_COLUMNS * MAX_TEXT_LEN];
+    size_t row_size = e->row_size + (uses_null && !table_has_null_bitmap(e));
+    char* batch = malloc(row_size * st->ninsert);
+    if (!batch) { printf("Error: not enough memory to prepare INSERT\n"); return; }
+    bool implicit_transaction = false;
+    if (uses_null && !db_enable_null_storage(db, e, &implicit_transaction, err, sizeof err)) {
+        free(batch);
+        printf("Error: %s\n", err);
+        return;
+    }
+
     Table table;
     db_table_handle(db, e, &table);
     for (uint32_t n = 0; n < st->ninsert; n++) {
-        for (uint32_t i = 0; i < e->num_columns; i++)
+        char* bytes = batch + n * row_size;
+        if (defaults) memcpy(bytes, defaults, e->row_size);
+        else {
+            memset(bytes, 0, e->row_size);
+            if (table_has_null_bitmap(e))
+                bytes[e->row_size - 1] = (char)((1u << e->num_columns) - 1);
+        }
+        for (uint32_t i = 0; i < ninputs; i++)
             put_value(e, bytes, columns[i], &st->insert_rows[n].values[i]);
-        if (!table_insert(&table, (int64_t)(e->next_rowid + n), bytes)) {
-            while (n) { n--; table_delete(&table, (int64_t)(e->next_rowid + n)); }
+    }
+    int conflict = insert_unique_conflict(&table, e, db_unique_columns(db, e), batch, st->ninsert);
+    if (conflict >= 0) {
+        print_unique_error(e, conflict);
+        if (implicit_transaction && !db_rollback(db, err, sizeof err)) printf("Error: %s\n", err);
+        free(batch);
+        return;
+    }
+    for (uint32_t n = 0; n < st->ninsert; n++) {
+        if (!table_insert(&table, (int64_t)(e->next_rowid + n), batch + n * row_size)) {
+            if (implicit_transaction) {
+                if (!db_rollback(db, err, sizeof err)) printf("Error: %s\n", err);
+            } else while (n) { n--; table_delete(&table, (int64_t)(e->next_rowid + n)); }
             printf("Error: duplicate row id\n");
+            free(batch);
             return;
         }
     }
+    free(batch);
     e->next_rowid += st->ninsert;
-    db_autocommit(db);
-    printf("%u row%s inserted.\n", st->ninsert, st->ninsert == 1 ? "" : "s");
+    if (finish_write(db, implicit_transaction))
+        printf("%u row%s inserted.\n", st->ninsert, st->ninsert == 1 ? "" : "s");
 }
 
 #define MAX_QUERY_FIELDS (MAX_RESULT_COLUMNS * 2 + MAX_CONDS)
 
-typedef struct { Resolved column; Aggregate aggregate; bool star; } QueryField;
+typedef struct { Resolved column; Aggregate aggregate; bool star, distinct; } QueryField;
+typedef struct {
+    Cell* entries;
+    size_t size, capacity;
+} DistinctSet;
+
 typedef struct {
     TableCatalogEntry* tabs[2];
     const char* names[2];
@@ -426,11 +600,12 @@ typedef struct {
     long double real;
     Cell extreme;
     const char* extreme_rows[2];
+    DistinctSet distinct;
 } Accumulator;
 
 static bool resolve_expression(const QueryExpr* expr, const QueryPlan* plan, QueryField* field,
                                char* err, size_t errlen) {
-    *field = (QueryField){ .aggregate = expr->aggregate, .star = expr->star };
+    *field = (QueryField){ .aggregate = expr->aggregate, .star = expr->star, .distinct = expr->distinct };
     if (expr->star) return true;
     if (!resolve(&expr->column, plan->tabs, plan->names,
                  plan->ntabs, &field->column, err, errlen)) return false;
@@ -478,12 +653,55 @@ static bool projected_terms(const Statement* st, QueryPlan* plan, const OrderTer
             projection = plan->nfields;
             plan->fields[plan->nfields++] = field;
         }
-        keys[i] = (SortKey){ field.column, term->descending, field.aggregate ? projection + 1 : 0 };
+        keys[i] = (SortKey){ field.column, term->descending, field.aggregate ? projection + 1 : 0, term->nulls };
     }
     return true;
 }
 
-static bool accumulate(const QueryPlan* plan, Accumulator* states, const char* const* rows) {
+static uint64_t hash_cell(Cell value) {
+    uint64_t hash;
+    if (value.type == CELL_TEXT) {
+        hash = UINT64_C(14695981039346656037);
+        for (size_t i = 0; i < value.text.size; i++) {
+            hash ^= (unsigned char)value.text.data[i];
+            hash *= UINT64_C(1099511628211);
+        }
+    } else hash = (uint64_t)value.integer;
+    hash ^= hash >> 33;
+    hash *= UINT64_C(0xff51afd7ed558ccd);
+    return hash ^ (hash >> 33);
+}
+
+static Cell* find_distinct_slot(Cell* entries, size_t capacity, Cell value) {
+    size_t index = (size_t)hash_cell(value) & (capacity - 1);
+    while (entries[index].type && compare_values(entries[index], value) != 0)
+        index = (index + 1) & (capacity - 1);
+    return &entries[index];
+}
+
+static bool add_distinct(DistinctSet* set, Cell value, bool* added) {
+    if (set->size >= set->capacity / 2) {
+        if (set->capacity > SIZE_MAX / sizeof *set->entries / 2) return false;
+        size_t capacity = set->capacity ? set->capacity * 2 : 16;
+        Cell* entries = calloc(capacity, sizeof *entries);
+        if (!entries) return false;
+        for (size_t i = 0; i < set->capacity; i++)
+            if (set->entries[i].type) *find_distinct_slot(entries, capacity, set->entries[i]) = set->entries[i];
+        free(set->entries);
+        set->entries = entries;
+        set->capacity = capacity;
+    }
+    Cell* entry = find_distinct_slot(set->entries, set->capacity, value);
+    *added = !entry->type;
+    if (*added) { *entry = value; set->size++; }
+    return true;
+}
+
+static void free_accumulators(Accumulator* states, int size) {
+    for (int i = 0; i < size; i++) free(states[i].distinct.entries);
+}
+
+static const char* accumulate(const QueryPlan* plan, Accumulator* states, const char* const* rows) {
     for (int i = 0; i < plan->nfields; i++) {
         const QueryField* field = &plan->fields[i];
         if (!field->aggregate) continue;
@@ -491,10 +709,16 @@ static bool accumulate(const QueryPlan* plan, Accumulator* states, const char* c
         Cell value = field->star ? (Cell){ .type = CELL_INT } :
                      read_cell(plan->tabs, rows, field->column);
         if (!value.type) continue;
+        if (field->distinct) {
+            bool added;
+            if (!add_distinct(&state->distinct, value, &added)) return "not enough memory for DISTINCT aggregate";
+            if (!added) continue;
+        }
         switch (field->aggregate) {
             case AGG_COUNT: break;
             case AGG_SUM:
-                if (__builtin_add_overflow(state->integer, value.integer, &state->integer)) return false;
+                if (__builtin_add_overflow(state->integer, value.integer, &state->integer))
+                    return "integer overflow in SUM";
                 break;
             case AGG_AVG:
             case AGG_TOTAL:
@@ -514,7 +738,7 @@ static bool accumulate(const QueryPlan* plan, Accumulator* states, const char* c
         }
         state->count++;
     }
-    return true;
+    return NULL;
 }
 
 static Cell finish_value(QueryField field, Accumulator state, const QueryPlan* plan, const char* const* rows) {
@@ -567,12 +791,16 @@ static const char* group_results(QueryPlan* plan, ResultBuffer* inputs, ResultBu
         Accumulator states[MAX_QUERY_FIELDS] = {0};
         const ResultRow* first = &inputs->rows[start];
         size_t end = start;
+        const char* error;
         do {
-            if (!accumulate(plan, states, inputs->rows[end].rows)) return "integer overflow in SUM";
+            error = accumulate(plan, states, inputs->rows[end].rows);
+            if (error) { free_accumulators(states, plan->nfields); return error; }
             end++;
         } while (end < inputs->size && compare_keys(first, &inputs->rows[end]) == 0);
         const char* rows[2] = { first->rows[0], first->rows[1] };
-        if (!finish_group(plan, states, rows, groups, output_order)) return "not enough memory to buffer groups";
+        bool finished = finish_group(plan, states, rows, groups, output_order);
+        free_accumulators(states, plan->nfields);
+        if (!finished) return "not enough memory to buffer groups";
         start = end;
     }
     return NULL;
@@ -594,7 +822,7 @@ static const char* accept_result(QueryOutput* output, const char** rows) {
         if (!append_result(output->inputs, rows, output->input_order)) return "not enough memory to buffer query results";
     } else if (output->aggregate) {
         if (!output->first[0]) { output->first[0] = rows[0]; output->first[1] = rows[1]; }
-        if (!accumulate(plan, output->states, rows)) return "integer overflow in SUM";
+        return accumulate(plan, output->states, rows);
     } else if (output->skip) output->skip--;
     else {
         print_row(plan->tabs, plan->out, plan->nout, rows);
@@ -611,7 +839,9 @@ static void print_header(const Statement* st, const QueryPlan* plan) {
         Resolved col = field->column;
         const char* column = plan->tabs[col.t]->columns[col.c].name;
         if (*alias) printf("%s", alias);
-        else if (field->aggregate) printf("%s(%s)", aggregate_name(field->aggregate), field->star ? "*" : column);
+        else if (field->aggregate)
+            printf("%s(%s%s)", aggregate_name(field->aggregate), field->distinct ? "DISTINCT " : "",
+                   field->star ? "*" : column);
         else if (st->select_star && plan->ntabs == 2) printf("%s.%s", plan->names[col.t], column);
         else printf("%s", column);
     }
@@ -721,7 +951,8 @@ static void exec_select(Database* db, Statement* st) {
             bool matched = true;
             if (c1) {
                 rows[1] = cursor_value(c1);
-                matched = compare_values(read_cell(plan.tabs, rows, jl), read_cell(plan.tabs, rows, jr)) == 0;
+                Cell left = read_cell(plan.tabs, rows, jl), right = read_cell(plan.tabs, rows, jr);
+                matched = left.type && right.type && compare_values(left, right) == 0;
             }
             has_match |= matched;
             if (matched && where_matches(st, &rc, plan.tabs, rows)) failure = accept_result(&output, rows);
@@ -766,6 +997,26 @@ static void exec_select(Database* db, Statement* st) {
     }
     free_results(&inputs);
     free_results(&groups);
+    free_accumulators(output.states, plan.nfields);
+}
+
+static int update_unique_conflict(Table* tree, TableCatalogEntry** tabs, const Statement* st,
+                                  const ResolvedConds* where, uint8_t mask, const Cell* values,
+                                  int first_unique) {
+    Cursor* cursor = table_start(tree);
+    int conflict = -1;
+    bool matched = false;
+    while (!cursor->end_of_table) {
+        const char* rows[1] = { cursor_value(cursor) };
+        if (where_matches(st, where, tabs, rows)) {
+            if (matched) { conflict = first_unique; break; }
+            matched = true;
+        } else if (conflict < 0) conflict = unique_conflict(tabs[0], mask, rows[0], values);
+        if (matched && conflict >= 0) break;
+        cursor_advance(cursor);
+    }
+    free(cursor);
+    return matched ? conflict : -1;
 }
 
 static void exec_update(Database* db, Statement* st) {
@@ -778,26 +1029,63 @@ static void exec_update(Database* db, Statement* st) {
     for (uint32_t i = 0; i < st->nsets; i++) {
         idx[i] = db_column_index(e, st->set_cols[i]);
         if (idx[i] < 0) { printf("Error: no such column: %s\n", st->set_cols[i]); return; }
+        for (uint32_t j = 0; j < i; j++)
+            if (idx[j] == idx[i]) idx[j] = -1;         /* the last assignment to a column wins */
+    }
+
+    bool uses_null = false;
+    uint8_t unique = db_unique_columns(db, e), updated_unique = 0;
+    Cell values[MAX_COLUMNS] = {0};
+    int first_unique = -1;
+    for (uint32_t i = 0; i < st->nsets; i++) {
+        if (idx[i] < 0) continue;
         if (!check_value(e, idx[i], &st->set_vals[i], err, sizeof err)) { printf("Error: %s\n", err); return; }
+        uses_null |= st->set_vals[i].is_null;
+        if (!st->set_vals[i].is_null && (unique & (1u << idx[i]))) {
+            values[idx[i]] = literal_cell(&st->set_vals[i]);
+            updated_unique |= (uint8_t)(1u << idx[i]);
+            first_unique = idx[i];
+        }
     }
     ResolvedConds rc;
     if (!resolve_conds(&st->where, tabs, NULL, 1, &rc, err, sizeof err)) { printf("Error: %s\n", err); return; }
 
     long n = 0;
     Table t; db_table_handle(db, e, &t);
+    if (updated_unique) {
+        int conflict = update_unique_conflict(&t, tabs, st, &rc, updated_unique, values, first_unique);
+        if (conflict >= 0) { print_unique_error(e, conflict); return; }
+    }
     Cursor* c = table_start(&t);
+    bool implicit_transaction = false;
+    if (uses_null && !table_has_null_bitmap(e)) {
+        while (!c->end_of_table) {
+            const char* rows[1] = { cursor_value(c) };
+            if (where_matches(st, &rc, tabs, rows)) break;
+            cursor_advance(c);
+        }
+        if (!c->end_of_table) {
+            free(c);
+            if (!db_enable_null_storage(db, e, &implicit_transaction, err, sizeof err)) {
+                printf("Error: %s\n", err); return;
+            }
+            db_table_handle(db, e, &t);
+            c = table_start(&t);
+        }
+    }
     while (!c->end_of_table) {
         char* row = cursor_value(c);
         const char* rows[1] = { row };
         if (where_matches(st, &rc, tabs, rows)) {
-            for (uint32_t i = 0; i < st->nsets; i++) put_value(e, row, idx[i], &st->set_vals[i]);
+            for (uint32_t i = 0; i < st->nsets; i++)
+                if (idx[i] >= 0) put_value(e, row, idx[i], &st->set_vals[i]);
             n++;
         }
         cursor_advance(c);
     }
     free(c);
-    db_autocommit(db);
-    printf("%ld row%s updated.\n", n, n == 1 ? "" : "s");
+    if (finish_write(db, implicit_transaction))
+        printf("%ld row%s updated.\n", n, n == 1 ? "" : "s");
 }
 
 static void exec_delete(Database* db, Statement* st) {
@@ -831,7 +1119,9 @@ void execute_statement(Database* db, Statement* st) {
     char err[128];
     switch (st->type) {
         case ST_CREATE: exec_create(db, st); break;
+        case ST_DROP: exec_drop(db, st); break;
         case ST_ALTER_RENAME: exec_rename(db, st); break;
+        case ST_ALTER_ADD: exec_add_column(db, st); break;
         case ST_INSERT: exec_insert(db, st); break;
         case ST_SELECT: exec_select(db, st); break;
         case ST_UPDATE: exec_update(db, st); break;

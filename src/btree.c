@@ -98,11 +98,40 @@ void table_init(Table* t, Pager* p, uint32_t root, uint32_t row_size) {
 }
 
 uint32_t btree_create_root(Pager* pager) {
-    uint32_t pn = pager_get_unused_page_num(pager);
+    uint32_t pn = pager_allocate_page(pager);
     void* node = pager_get_page(pager, pn);
     init_leaf(node);
     set_root(node, true);
     return pn;
+}
+
+uint32_t btree_sorted_page_budget(uint32_t row_size, uint32_t nrows) {
+    uint32_t leaf_capacity = (PAGE_SIZE - HDR_SIZE) / (KEY_SIZE + row_size);
+    if (nrows <= leaf_capacity) return 1;
+
+    /* Ascending inserts split the last leaf after every half leaf of new rows. */
+    uint32_t left_at_split = (leaf_capacity + 2) / 2;
+    uint32_t nodes = 2 + (nrows - leaf_capacity - 1) / left_at_split;
+    uint32_t pages = nodes;
+    const uint32_t min_children = INTERNAL_MAX / 2;
+    while (nodes > INTERNAL_MAX + 1) {
+        nodes = (nodes + min_children - 1) / min_children;
+        pages += nodes;
+    }
+    return pages + 1;                         /* root */
+}
+
+static void release_node(Pager* pager, uint32_t page) {
+    void* node = pager_get_page(pager, page);
+    if (node_type(node) == NODE_INTERNAL) {
+        for (uint32_t i = 0; i <= int_n(node); i++)
+            release_node(pager, int_child(node, i));
+    }
+    pager_release_page(pager, page);
+}
+
+void btree_release(Table* table) {
+    release_node(table->pager, table->root_page_num);
 }
 
 /* ---------- searching ---------- */
@@ -170,7 +199,7 @@ static void create_new_root(Table* t, uint32_t right_page) {
     Pager* pg = t->pager;
     void* root  = pager_get_page(pg, t->root_page_num);
     void* right = pager_get_page(pg, right_page);
-    uint32_t left_page = pager_get_unused_page_num(pg);
+    uint32_t left_page = pager_allocate_page(pg);
     void* left = pager_get_page(pg, left_page);
 
     memcpy(left, root, PAGE_SIZE);          /* old root becomes the left child */
@@ -209,7 +238,7 @@ static void internal_split_and_insert(Table* t, uint32_t parent_page, uint32_t c
     int64_t old_max = node_max_key(t, old);
     void* child = pager_get_page(pg, child_page);
     int64_t child_max = node_max_key(t, child);
-    uint32_t new_page = pager_get_unused_page_num(pg);
+    uint32_t new_page = pager_allocate_page(pg);
     bool splitting_root = is_root(old);
     void* parent;
     void* new_node = NULL;
@@ -290,7 +319,7 @@ static void leaf_split_and_insert(Cursor* c, int64_t key, const void* row) {
     void* old = pager_get_page(pg, c->page_num);
     int64_t old_max = node_max_key(t, old);
 
-    uint32_t new_page = pager_get_unused_page_num(pg);
+    uint32_t new_page = pager_allocate_page(pg);
     void* nw = pager_get_page(pg, new_page);
     init_leaf(nw);
     set_parent(nw, parent_of(old));

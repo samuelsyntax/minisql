@@ -21,6 +21,8 @@ typedef struct {
 
 uint32_t btree_create_root(Pager* pager);                 /* allocates an empty leaf root */
 void     table_init(Table* t, Pager* p, uint32_t root, uint32_t row_size);
+uint32_t btree_sorted_page_budget(uint32_t row_size, uint32_t nrows);
+void     btree_release(Table* t);
 
 Cursor*  table_start(Table* t);                           /* first row (caller frees)     */
 Cursor*  table_find(Table* t, int64_t key);               /* position of key (caller frees)*/

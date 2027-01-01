@@ -12,9 +12,12 @@
 
 static void print_help(void) {
     printf("MiniSQL commands:\n"
-           "  CREATE TABLE [IF NOT EXISTS] t (id INT, name TEXT(30), ...);\n"
+           "  CREATE TABLE [IF NOT EXISTS] t (id INT NOT NULL, name TEXT(30) UNIQUE, ...);\n"
+           "  DROP TABLE [IF EXISTS] t;\n"
+           "  ALTER TABLE t ADD COLUMN name TEXT(30) DEFAULT 'Unknown';\n"
            "  ALTER TABLE t RENAME TO u;   ALTER TABLE t RENAME COLUMN id TO code;\n"
-           "  INSERT INTO t [(id, name)] VALUES (1, 'Ada'), (2, 'Tunde');\n"
+           "  INSERT INTO t [(id, name)] VALUES (1, 'Ada'), (2, NULL);\n"
+           "  Omitted columns use their literal DEFAULT or NULL.\n"
            "  SELECT [DISTINCT] columns FROM t [[LEFT] JOIN u ON t.a = u.b]\n"
            "      [WHERE condition] [GROUP BY col, ...] [HAVING condition]\n"
            "      [ORDER BY col [ASC | DESC], ...] [LIMIT n [OFFSET n]];\n"
@@ -39,7 +42,26 @@ static void print_identifier(const char* name) {
     putchar('"');
 }
 
-static void print_schema(TableCatalogEntry* e) {
+static void print_default(const ColumnDef* column, const char* row) {
+    const char* value = row + column->offset;
+    printf(" DEFAULT ");
+    if (column->type == COL_INT) {
+        int64_t number;
+        memcpy(&number, value, sizeof number);
+        printf("%lld", (long long)number);
+    } else {
+        putchar('\'');
+        for (uint32_t i = 0; i < column->size && value[i]; i++) {
+            if (value[i] == '\'') putchar('\'');
+            putchar(value[i]);
+        }
+        putchar('\'');
+    }
+}
+
+static void print_schema(Database* db, TableCatalogEntry* e) {
+    const char* defaults = e->defaults_page ? pager_get_page(db->pager, e->defaults_page) : NULL;
+    uint8_t unique = db_unique_columns(db, e);
     printf("CREATE TABLE ");
     print_identifier(e->name);
     printf(" (");
@@ -48,6 +70,9 @@ static void print_schema(TableCatalogEntry* e) {
         if (i) printf(", ");
         print_identifier(c->name);
         if (c->type == COL_INT) printf(" INT"); else printf(" TEXT(%u)", c->size);
+        if (e->not_null & (1u << i)) printf(" NOT NULL");
+        if (unique & (1u << i)) printf(" UNIQUE");
+        if (!table_column_is_null(e, defaults, i)) print_default(c, defaults);
     }
     printf(");\n");
 }
@@ -71,10 +96,10 @@ static bool handle_meta(Database* db, char* line) {
         while (end > name && isspace((unsigned char)end[-1])) *--end = '\0';
         if (*name) {
             TableCatalogEntry* e = db_find_table(db, name);
-            if (e) print_schema(e); else printf("Error: no such table: %s\n", name);
+            if (e) print_schema(db, e); else printf("Error: no such table: %s\n", name);
         } else {
             for (int i = 0; i < MAX_TABLES; i++)
-                if (db->header->tables[i].in_use) print_schema(&db->header->tables[i]);
+                if (db->header->tables[i].in_use) print_schema(db, &db->header->tables[i]);
         }
         return true;
     }

@@ -2,3 +2,4 @@
 /minisql.exe
 *.db
 *.db-journal
+*.db-journal.tmp

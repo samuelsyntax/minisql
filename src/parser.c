@@ -2,13 +2,15 @@
  * parser.c - recursive-descent SQL parser. Produces a Statement struct.
  *
  * Grammar (keywords are case-insensitive):
- *   CREATE TABLE [IF NOT EXISTS] name ( col INT | col TEXT(n) , ... )
- *   ALTER TABLE name RENAME [COLUMN col] TO name
- *   INSERT INTO name [(col, ...)] VALUES (v, ...), ...
+ *   CREATE TABLE [IF NOT EXISTS] name (col type [NOT NULL] [UNIQUE] [DEFAULT literal], ...)
+ *   DROP TABLE [IF EXISTS] name
+ *   ALTER TABLE name RENAME [COLUMN col] TO name | ADD [COLUMN] col type
+ *   INSERT INTO name [(col, ...)] VALUES (v, ...), ... | DEFAULT VALUES
  *   SELECT [DISTINCT] (* | result [AS alias], ...) FROM name [AS alias]
  *          [ [INNER | LEFT [OUTER]] JOIN name [AS alias] ON colref = colref ] [ WHERE expr ]
  *          [ GROUP BY term, ... ] [ HAVING expr ]
- *          [ ORDER BY term [ASC | DESC], ... ] [ LIMIT n [ OFFSET n ] ]
+ *          [ ORDER BY term [ASC | DESC] [NULLS FIRST | NULLS LAST], ... ]
+ *          [ LIMIT n [ OFFSET n ] ]
  *   UPDATE name SET col = v [, col = v]* [ WHERE ... ]
  *   DELETE FROM name [ WHERE ... ]
  *   BEGIN [TRANSACTION] | COMMIT | ROLLBACK
@@ -50,9 +52,10 @@ static bool parse_ident(P* p, char* dst, size_t cap, const char* what) {
 static bool parse_value(P* p, Value* v) {
     Token* t = peek(p);
     memset(v, 0, sizeof *v);
+    if (accept_kw(p, "NULL")) { v->is_null = true; return true; }
     if (t->type == TK_INT)    { v->is_int = true; v->i = t->ival; next(p); return true; }
     if (t->type == TK_STRING) { v->is_int = false; snprintf(v->s, sizeof v->s, "%s", t->text); next(p); return true; }
-    return fail(p, "syntax error: expected a number or 'string' value");
+    return fail(p, "syntax error: expected a number, string, or NULL");
 }
 
 static bool parse_colref(P* p, ColRef* c) {
@@ -105,7 +108,7 @@ static bool parse_filter_term(P* p, Filter* filter, bool allow_aggregate, int* r
             CmpOp op = accept_kw(p, "NOT") ? OP_NOT_NULL : OP_IS_NULL;
             if (!expect_kw(p, "NULL") || !append_filter_condition(p, filter, expr, op, false, root)) return false;
         } else if (accept_kw(p, "LIKE")) {
-            if (peek(p)->type != TK_STRING) return fail(p, "LIKE expects a text pattern");
+            if (peek(p)->type != TK_STRING && !is_kw(p, "NULL")) return fail(p, "LIKE expects a text pattern");
             if (!append_filter_condition(p, filter, expr, OP_LIKE, true, root)) return false;
         } else if (accept_kw(p, "BETWEEN")) {
             int upper;
@@ -177,7 +180,9 @@ static bool parse_query_expr(P* p, QueryExpr* expr) {
         if (!expr->aggregate) return fail(p, "unsupported SQL function");
         next(p);
         next(p);                        /* '(' */
-        expr->star = expr->aggregate == AGG_COUNT && accept(p, TK_STAR);
+        expr->distinct = accept_kw(p, "DISTINCT");
+        if (!expr->distinct) accept_kw(p, "ALL");
+        expr->star = !expr->distinct && expr->aggregate == AGG_COUNT && accept(p, TK_STAR);
         if (!expr->star && !parse_colref(p, &expr->column)) return false;
         return expect(p, TK_RPAREN, "')'");
     }
@@ -196,6 +201,11 @@ static bool parse_terms(P* p, OrderTerm* terms, uint32_t* count, bool ordering) 
         if (ordering) {
             term->descending = accept_kw(p, "DESC");
             if (!term->descending) accept_kw(p, "ASC");
+            if (accept_kw(p, "NULLS")) {
+                if (accept_kw(p, "FIRST")) term->nulls = NULLS_FIRST;
+                else if (accept_kw(p, "LAST")) term->nulls = NULLS_LAST;
+                else return fail(p, "syntax error: expected FIRST or LAST after NULLS");
+            }
         }
     } while (accept(p, TK_COMMA));
     return true;
@@ -218,6 +228,46 @@ static bool parse_limit(P* p, Statement* st) {
     return true;
 }
 
+static bool parse_column(P* p, Statement* st) {
+    if (st->new_ncols >= MAX_COLUMNS) return fail(p, "too many columns (max 6)");
+    ColumnDef* column = &st->new_cols[st->new_ncols];
+    Value* default_value = &st->new_defaults[st->new_ncols];
+    default_value->is_null = true;
+    if (!parse_ident(p, column->name, sizeof column->name, "column name")) return false;
+    if (accept_kw(p, "INT") || accept_kw(p, "INTEGER")) {
+        column->type = COL_INT;
+        column->size = 8;
+    } else if (accept_kw(p, "TEXT")) {
+        column->type = COL_TEXT;
+        column->size = 32;
+        if (accept(p, TK_LPAREN)) {
+            if (peek(p)->type != TK_INT || peek(p)->ival < 1 || peek(p)->ival > MAX_TEXT_LEN)
+                return fail(p, "TEXT size must be between 1 and 255");
+            column->size = (uint32_t)next(p)->ival;
+            if (!expect(p, TK_RPAREN, "')'")) return false;
+        }
+    } else return fail(p, "unknown column type (use INT or TEXT(n))");
+
+    uint8_t bit = (uint8_t)(1u << st->new_ncols);
+    for (;;) {
+        if (accept_kw(p, "NOT")) {
+            if (!expect_kw(p, "NULL")) return false;
+            st->new_not_null |= bit;
+        } else if (accept_kw(p, "DEFAULT")) {
+            bool parenthesized = accept(p, TK_LPAREN);
+            if (!parse_value(p, default_value)) return false;
+            if (parenthesized && !expect(p, TK_RPAREN, "')'")) return false;
+        } else if (accept_kw(p, "UNIQUE")) {
+            st->new_unique |= bit;
+        } else if (!accept_kw(p, "NULL")) break;
+    }
+    for (uint32_t j = 0; j < st->new_ncols; j++)
+        if (strcasecmp(st->new_cols[j].name, column->name) == 0) return fail(p, "duplicate column name");
+    st->has_defaults |= !default_value->is_null;
+    st->new_ncols++;
+    return true;
+}
+
 static bool parse_create(P* p, Statement* st) {
     st->type = ST_CREATE;
     if (!expect_kw(p, "TABLE")) return false;
@@ -226,37 +276,33 @@ static bool parse_create(P* p, Statement* st) {
         if (!expect_kw(p, "NOT") || !expect_kw(p, "EXISTS")) return false;
         st->if_not_exists = true;
     }
-    if (!parse_ident(p, st->table, sizeof st->table, "table name")) return false;
-    if (!expect(p, TK_LPAREN, "'('")) return false;
-    uint32_t off = 0;
-    do {
-        if (st->new_ncols >= MAX_COLUMNS) return fail(p, "too many columns (max 6)");
-        ColumnDef* c = &st->new_cols[st->new_ncols];
-        memset(c, 0, sizeof *c);
-        if (!parse_ident(p, c->name, sizeof c->name, "column name")) return false;
-        if (accept_kw(p, "INT") || accept_kw(p, "INTEGER")) {
-            c->type = COL_INT; c->size = 8;
-        } else if (accept_kw(p, "TEXT")) {
-            c->type = COL_TEXT; c->size = 32;                 /* default width */
-            if (accept(p, TK_LPAREN)) {
-                if (peek(p)->type != TK_INT || peek(p)->ival < 1 || peek(p)->ival > MAX_TEXT_LEN)
-                    return fail(p, "TEXT size must be between 1 and 255");
-                c->size = (uint32_t)next(p)->ival;
-                if (!expect(p, TK_RPAREN, "')'")) return false;
-            }
-        } else return fail(p, "unknown column type (use INT or TEXT(n))");
-        c->offset = off; off += c->size;
-        for (uint32_t j = 0; j < st->new_ncols; j++)
-            if (strcasecmp(st->new_cols[j].name, c->name) == 0) return fail(p, "duplicate column name");
-        st->new_ncols++;
-    } while (accept(p, TK_COMMA));
+    if (!parse_ident(p, st->table, sizeof st->table, "table name") || !expect(p, TK_LPAREN, "'('"))
+        return false;
+    do { if (!parse_column(p, st)) return false; } while (accept(p, TK_COMMA));
     return expect(p, TK_RPAREN, "')'");
 }
 
+static bool parse_drop(P* p, Statement* st) {
+    st->type = ST_DROP;
+    if (!expect_kw(p, "TABLE")) return false;
+    if (is_kw(p, "IF") && p->tl->tokens[p->tl->pos + 1].type == TK_IDENT) {
+        next(p);
+        if (!expect_kw(p, "EXISTS")) return false;
+        st->if_exists = true;
+    }
+    return parse_ident(p, st->table, sizeof st->table, "table name");
+}
+
 static bool parse_alter(P* p, Statement* st) {
+    if (!expect_kw(p, "TABLE") || !parse_ident(p, st->table, sizeof st->table, "table name")) return false;
+    if (accept_kw(p, "ADD")) {
+        st->type = ST_ALTER_ADD;
+        accept_kw(p, "COLUMN");
+        if (!parse_column(p, st)) return false;
+        return !st->new_unique || fail(p, "cannot add a UNIQUE column");
+    }
     st->type = ST_ALTER_RENAME;
-    if (!expect_kw(p, "TABLE") || !parse_ident(p, st->table, sizeof st->table, "table name") ||
-        !expect_kw(p, "RENAME")) return false;
+    if (!expect_kw(p, "RENAME")) return false;
     if (accept_kw(p, "TO")) return parse_ident(p, st->rename_to, sizeof st->rename_to, "new table name");
     accept_kw(p, "COLUMN");
     return parse_ident(p, st->rename_column, sizeof st->rename_column, "column name") &&
@@ -267,6 +313,11 @@ static bool parse_insert(P* p, Statement* st) {
     st->type = ST_INSERT;
     if (!expect_kw(p, "INTO")) return false;
     if (!parse_ident(p, st->table, sizeof st->table, "table name")) return false;
+    if (accept_kw(p, "DEFAULT")) {
+        st->default_values = true;
+        st->ninsert = 1;
+        return expect_kw(p, "VALUES");
+    }
     if (accept(p, TK_LPAREN)) {
         do {
             if (st->ninsert_columns == MAX_COLUMNS) return fail(p, "too many INSERT columns");
@@ -363,6 +414,7 @@ bool parse_statement(TokenList* tl, Statement* st, char* err, size_t errlen) {
     tl->pos = 0;
     bool ok;
     if      (accept_kw(&p, "CREATE"))   ok = parse_create(&p, st);
+    else if (accept_kw(&p, "DROP"))     ok = parse_drop(&p, st);
     else if (accept_kw(&p, "ALTER"))    ok = parse_alter(&p, st);
     else if (accept_kw(&p, "INSERT"))   ok = parse_insert(&p, st);
     else if (accept_kw(&p, "SELECT"))   ok = parse_select(&p, st);

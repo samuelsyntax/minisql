@@ -18,8 +18,16 @@ Database*          db_open(const char* filename);
 void               db_close(Database* db);
 
 TableCatalogEntry* db_find_table(Database* db, const char* name);
-bool               db_create_table(Database* db, const char* name,
-                                   const ColumnDef* cols, uint32_t ncols, char* err, size_t errlen);
+TableCatalogEntry* db_create_table(Database* db, const char* name,
+                                   const ColumnDef* cols, uint32_t ncols, uint8_t not_null,
+                                   uint8_t unique, bool has_defaults, char* err, size_t errlen);
+uint8_t            db_unique_columns(const Database* db, const TableCatalogEntry* table);
+void               db_drop_table(Database* db, TableCatalogEntry* table);
+bool               db_enable_null_storage(Database* db, TableCatalogEntry* table,
+                                           bool* implicit_transaction, char* err, size_t errlen);
+bool               db_add_column(Database* db, TableCatalogEntry* table, ColumnDef column,
+                                  bool not_null, const char* default_bytes,
+                                  bool* implicit_transaction, char* err, size_t errlen);
 void               db_table_handle(Database* db, TableCatalogEntry* e, Table* out);
 int                db_column_index(const TableCatalogEntry* e, const char* col);
 

@@ -44,7 +44,7 @@ try {
 
     Write-Output "PASS: SQL demo ran (see $demoOutputPath)"
 
-    foreach ($fixture in @('query_features', 'grouped_queries')) {
+    foreach ($fixture in @('query_features', 'grouped_queries', 'nullable_rows')) {
         $queryOutput = Get-Content -Raw -Path "tests/$fixture.sql" | & (Join-Path $projectRoot 'minisql.exe') $databasePath
         if ($LASTEXITCODE -ne 0) {
             throw "$fixture failed with exit code $LASTEXITCODE."
@@ -55,6 +55,10 @@ try {
             throw "Output differed from tests/$fixture.out."
         }
         Write-Output "PASS: $fixture"
+    }
+    $reopenedOutput = "INSERT INTO replacement DEFAULT VALUES; SELECT COUNT(*) FROM replacement WHERE num = 12 AND source = 'seed' AND weight IS NULL AND textval IS NULL;" | & (Join-Path $projectRoot 'minisql.exe') $databasePath
+    if ($LASTEXITCODE -ne 0 -or $reopenedOutput -cnotcontains '2') {
+        throw 'The stored default or NULL value did not survive reopening.'
     }
 }
 finally {

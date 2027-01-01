@@ -27,7 +27,7 @@ typedef struct {
 bool lex(const char* sql, TokenList* out, char* err, size_t errlen);
 
 /* ================= AST / statements ================= */
-typedef struct { bool is_int; int64_t i; char s[MAX_TEXT_LEN + 1]; } Value;
+typedef struct { bool is_int, is_null; int64_t i; char s[MAX_TEXT_LEN + 1]; } Value;
 
 typedef struct {
     bool has_table;
@@ -45,6 +45,7 @@ typedef struct {
     ColRef column;
     Aggregate aggregate;
     bool star;
+    bool distinct;
 } QueryExpr;
 
 typedef enum { OP_EQ, OP_NE, OP_LT, OP_GT, OP_LE, OP_GE, OP_IS_NULL, OP_NOT_NULL, OP_LIKE } CmpOp;
@@ -64,14 +65,17 @@ typedef struct {
     char alias[MAX_NAME_LEN];
 } SelectItem;
 
+typedef enum { NULLS_DEFAULT, NULLS_FIRST, NULLS_LAST } NullOrder;
+
 typedef struct {
     QueryExpr expr;
     int64_t position;                   /* 1-based SELECT result position */
     bool descending;
+    NullOrder nulls;
 } OrderTerm;
 
 typedef enum {
-    ST_CREATE, ST_ALTER_RENAME, ST_INSERT, ST_SELECT, ST_UPDATE, ST_DELETE,
+    ST_CREATE, ST_DROP, ST_ALTER_RENAME, ST_ALTER_ADD, ST_INSERT, ST_SELECT, ST_UPDATE, ST_DELETE,
     ST_BEGIN, ST_COMMIT, ST_ROLLBACK
 } StmtType;
 
@@ -88,7 +92,12 @@ typedef struct {
     /* CREATE TABLE */
     ColumnDef  new_cols[MAX_COLUMNS];
     uint32_t   new_ncols;
+    uint8_t    new_not_null;
+    uint8_t    new_unique;
+    Value      new_defaults[MAX_COLUMNS];
+    bool       has_defaults;
     bool       if_not_exists;
+    bool       if_exists;
 
     /* ALTER TABLE RENAME */
     char       rename_column[MAX_COL_NAME_LEN];
@@ -99,6 +108,7 @@ typedef struct {
     uint32_t   ninsert_columns;
     InsertRow  insert_rows[MAX_INSERT_ROWS];
     uint32_t   ninsert;
+    bool       default_values;
 
     /* SELECT */
     bool       select_star;
