@@ -4,8 +4,9 @@
  * Grammar (keywords are case-insensitive):
  *   CREATE TABLE name ( col INT | col TEXT(n) , ... )
  *   INSERT INTO name VALUES ( v, ... )
- *   SELECT (* | COUNT(*) | colref, ...) FROM name
- *          [ [INNER] JOIN name ON colref = colref ] [ WHERE cond [AND cond]* ]
+ *   SELECT [DISTINCT] (* | COUNT(*) | colref, ...) FROM name
+ *          [ [INNER] JOIN name ON colref = colref ] [ WHERE expr ]
+ *          [ ORDER BY term [ASC | DESC], ... ] [ LIMIT n [ OFFSET n ] ]
  *   UPDATE name SET col = v [, col = v]* [ WHERE ... ]
  *   DELETE FROM name [ WHERE ... ]
  *   BEGIN [TRANSACTION] | COMMIT | ROLLBACK
@@ -35,7 +36,10 @@ static bool expect(P* p, TokenType t, const char* what) {
 }
 
 static bool parse_ident(P* p, char* dst, size_t cap, const char* what) {
-    if (peek(p)->type != TK_IDENT) { char m[96]; snprintf(m, sizeof m, "syntax error: expected %s", what); return fail(p, m); }
+    if (peek(p)->type != TK_IDENT && peek(p)->type != TK_QUOTED_IDENT) {
+        char m[96]; snprintf(m, sizeof m, "syntax error: expected %s", what); return fail(p, m);
+    }
+    if (!peek(p)->text[0]) return fail(p, "identifier cannot be empty");
     if (strlen(peek(p)->text) >= cap) return fail(p, "identifier too long");
     snprintf(dst, cap, "%s", next(p)->text);
     return true;
@@ -63,23 +67,87 @@ static bool parse_colref(P* p, ColRef* c) {
     return true;
 }
 
+static int where_node(Statement* st, WhereOp op, int left, int right) {
+    int index = st->nwhere++;
+    st->where_nodes[index] = (WhereNode){ op, left, right };
+    return index;
+}
+
+static bool parse_or(P* p, Statement* st, int* root);
+
+static bool parse_where_term(P* p, Statement* st, int* root) {
+    if (accept(p, TK_LPAREN))
+        return parse_or(p, st, root) && expect(p, TK_RPAREN, "')'");
+
+    if (st->nconds >= MAX_CONDS) return fail(p, "too many WHERE conditions");
+    Condition* c = &st->conds[st->nconds];
+    if (!parse_colref(p, &c->left)) return false;
+    switch (peek(p)->type) {
+        case TK_EQ: c->op = OP_EQ; break;  case TK_NE: c->op = OP_NE; break;
+        case TK_LT: c->op = OP_LT; break;  case TK_GT: c->op = OP_GT; break;
+        case TK_LE: c->op = OP_LE; break;  case TK_GE: c->op = OP_GE; break;
+        default: return fail(p, "syntax error: expected a comparison operator");
+    }
+    next(p);
+    if (!parse_value(p, &c->rhs)) return false;
+    *root = where_node(st, WHERE_CMP, (int)st->nconds++, 0);
+    return true;
+}
+
+static bool parse_and(P* p, Statement* st, int* root) {
+    if (!parse_where_term(p, st, root)) return false;
+    while (accept_kw(p, "AND")) {
+        int right;
+        if (!parse_where_term(p, st, &right)) return false;
+        *root = where_node(st, WHERE_AND, *root, right);
+    }
+    return true;
+}
+
+static bool parse_or(P* p, Statement* st, int* root) {
+    if (!parse_and(p, st, root)) return false;
+    while (accept_kw(p, "OR")) {
+        int right;
+        if (!parse_and(p, st, &right)) return false;
+        *root = where_node(st, WHERE_OR, *root, right);
+    }
+    return true;
+}
+
 static bool parse_where(P* p, Statement* st) {
-    st->nconds = 0;
-    if (!accept_kw(p, "WHERE")) return true;
+    return !accept_kw(p, "WHERE") || parse_or(p, st, &st->where_root);
+}
+
+static bool parse_order(P* p, Statement* st) {
+    if (!accept_kw(p, "ORDER")) return true;
+    if (!expect_kw(p, "BY")) return false;
     do {
-        if (st->nconds >= MAX_CONDS) return fail(p, "too many WHERE conditions");
-        Condition* c = &st->conds[st->nconds];
-        if (!parse_colref(p, &c->left)) return false;
-        switch (peek(p)->type) {
-            case TK_EQ: c->op = OP_EQ; break;  case TK_NE: c->op = OP_NE; break;
-            case TK_LT: c->op = OP_LT; break;  case TK_GT: c->op = OP_GT; break;
-            case TK_LE: c->op = OP_LE; break;  case TK_GE: c->op = OP_GE; break;
-            default: return fail(p, "syntax error: expected a comparison operator");
-        }
-        next(p);
-        if (!parse_value(p, &c->rhs)) return false;
-        st->nconds++;
-    } while (accept_kw(p, "AND"));
+        if (st->norder == MAX_RESULT_COLUMNS) return fail(p, "too many ORDER BY terms");
+        OrderTerm* term = &st->order[st->norder++];
+        if (peek(p)->type == TK_INT) {
+            term->position = next(p)->ival;
+            if (term->position < 1) return fail(p, "ORDER BY position must be positive");
+        } else if (!parse_colref(p, &term->column)) return false;
+        term->descending = accept_kw(p, "DESC");
+        if (!term->descending) accept_kw(p, "ASC");
+    } while (accept(p, TK_COMMA));
+    return true;
+}
+
+static bool parse_limit(P* p, Statement* st) {
+    if (!accept_kw(p, "LIMIT")) return true;
+    st->has_limit = true;
+    if (peek(p)->type != TK_INT) return fail(p, "LIMIT expects an integer");
+    st->limit = next(p)->ival;
+    if (accept(p, TK_COMMA)) {
+        if (peek(p)->type != TK_INT) return fail(p, "LIMIT expects an integer after ','");
+        if (st->limit > 0) st->offset = (uint64_t)st->limit;
+        st->limit = next(p)->ival;
+    } else if (accept_kw(p, "OFFSET")) {
+        if (peek(p)->type != TK_INT) return fail(p, "OFFSET expects an integer");
+        int64_t offset = next(p)->ival;
+        if (offset > 0) st->offset = (uint64_t)offset;
+    }
     return true;
 }
 
@@ -128,6 +196,8 @@ static bool parse_insert(P* p, Statement* st) {
 
 static bool parse_select(P* p, Statement* st) {
     st->type = ST_SELECT;
+    st->select_distinct = accept_kw(p, "DISTINCT");
+    if (!st->select_distinct) accept_kw(p, "ALL");
     if (accept(p, TK_STAR)) {
         st->select_star = true;
     } else if (is_kw(p, "COUNT")) {
@@ -136,7 +206,7 @@ static bool parse_select(P* p, Statement* st) {
         st->select_count = true;
     } else {
         do {
-            if (st->nselect >= MAX_COLUMNS * 2) return fail(p, "too many selected columns");
+            if (st->nselect >= MAX_RESULT_COLUMNS) return fail(p, "too many selected columns");
             if (!parse_colref(p, &st->select_cols[st->nselect++])) return false;
         } while (accept(p, TK_COMMA));
     }
@@ -152,7 +222,7 @@ static bool parse_select(P* p, Statement* st) {
         if (!expect(p, TK_EQ, "'='")) return false;
         if (!parse_colref(p, &st->on_right)) return false;
     }
-    return parse_where(p, st);
+    return parse_where(p, st) && parse_order(p, st) && parse_limit(p, st);
 }
 
 static bool parse_update(P* p, Statement* st) {

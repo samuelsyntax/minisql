@@ -11,6 +11,7 @@
  * db_open() "hot-recovers" by restoring it, so partial work never survives.
  */
 #include "db.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,10 +46,37 @@ static void load_header(Database* db) {
     }
 }
 
+static bool check_file_format(const char* filename, bool allow_empty) {
+    FILE* file = fopen(filename, "rb");
+    if (!file) {
+        if (errno == ENOENT) return true;
+        fprintf(stderr, "Error: cannot read '%s': %s\n", filename, strerror(errno));
+        return false;
+    }
+    uint32_t magic;
+    size_t bytes = fread(&magic, 1, sizeof magic, file);
+    bool read_error = ferror(file);
+    fclose(file);
+    if (!read_error && ((allow_empty && !bytes) || (bytes == sizeof magic && magic == FILE_MAGIC)))
+        return true;
+    fprintf(stderr, "Error: '%s' is not a readable MiniSQL database file\n", filename);
+    return false;
+}
+
 Database* db_open(const char* filename) {
     Database* db = calloc(1, sizeof(Database));
+    if (!db) { fprintf(stderr, "Error: not enough memory to open database\n"); return NULL; }
+    if (strlen(filename) >= sizeof db->filename) {
+        fprintf(stderr, "Error: database filename is too long\n");
+        free(db);
+        return NULL;
+    }
     snprintf(db->filename, sizeof db->filename, "%s", filename);
     snprintf(db->journal_path, sizeof db->journal_path, "%s-journal", filename);
+    if (!check_file_format(filename, true) || !check_file_format(db->journal_path, false)) {
+        free(db);
+        return NULL;
+    }
 
     /* hot-journal recovery: an old journal means a transaction never committed */
     if (access(db->journal_path, F_OK) == 0) {

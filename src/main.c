@@ -8,24 +8,43 @@
 #include "sql.h"
 #include "executor.h"
 
-#define LINE_MAX_LEN 4096
+#define STATEMENT_CAPACITY 16384
 
 static void print_help(void) {
     printf("MiniSQL commands:\n"
            "  CREATE TABLE t (id INT, name TEXT(30), ...);\n"
            "  INSERT INTO t VALUES (1, 'Ada');\n"
-           "  SELECT * | COUNT(*) | col, t.col FROM t [JOIN u ON t.a = u.b] [WHERE c = v AND ...];\n"
+           "  SELECT [DISTINCT] * | COUNT(*) | col, t.col FROM t [JOIN u ON t.a = u.b]\n"
+           "      [WHERE condition] [ORDER BY col [ASC | DESC], ...] [LIMIT n [OFFSET n]];\n"
+           "  WHERE supports AND, OR, and parentheses.\n"
            "  UPDATE t SET col = v [, ...] [WHERE ...];   DELETE FROM t [WHERE ...];\n"
            "  BEGIN; COMMIT; ROLLBACK;\n"
            "Meta commands:  .tables   .schema [table]   .help   .exit\n");
 }
 
+static void print_identifier(const char* name) {
+    const char* p = name;
+    if (isalpha((unsigned char)*p) || *p == '_') {
+        while (isalnum((unsigned char)*p) || *p == '_') p++;
+        if (!*p) { fputs(name, stdout); return; }
+    }
+    putchar('"');
+    for (p = name; *p; p++) {
+        if (*p == '"') putchar('"');
+        putchar(*p);
+    }
+    putchar('"');
+}
+
 static void print_schema(TableCatalogEntry* e) {
-    printf("CREATE TABLE %s (", e->name);
+    printf("CREATE TABLE ");
+    print_identifier(e->name);
+    printf(" (");
     for (uint32_t i = 0; i < e->num_columns; i++) {
         const ColumnDef* c = &e->columns[i];
         if (i) printf(", ");
-        if (c->type == COL_INT) printf("%s INT", c->name); else printf("%s TEXT(%u)", c->name, c->size);
+        print_identifier(c->name);
+        if (c->type == COL_INT) printf(" INT"); else printf(" TEXT(%u)", c->size);
     }
     printf(");\n");
 }
@@ -43,8 +62,11 @@ static bool handle_meta(Database* db, char* line) {
         return true;
     }
     if (!strcmp(cmd, ".schema")) {
-        char* name = strtok(NULL, " \t\r\n");
-        if (name) {
+        char* name = cmd + strlen(cmd) + 1;
+        while (isspace((unsigned char)*name)) name++;
+        char* end = name + strlen(name);
+        while (end > name && isspace((unsigned char)end[-1])) *--end = '\0';
+        if (*name) {
             TableCatalogEntry* e = db_find_table(db, name);
             if (e) print_schema(e); else printf("Error: no such table: %s\n", name);
         } else {
@@ -57,47 +79,105 @@ static bool handle_meta(Database* db, char* line) {
     return true;
 }
 
-/* true if the text (ignoring spaces) ends with ';' that is not inside a string */
-static bool statement_complete(const char* s) {
-    bool in_str = false; char last = 0;
-    for (; *s; s++) {
-        if (*s == '\'') in_str = !in_str;
-        if (!isspace((unsigned char)*s)) last = *s;
+static void run_statement(Database* db, char* sql, size_t length, bool overflow) {
+    if (overflow || !length) return;
+    sql[length] = '\0';
+    char err[128] = "";
+    TokenList* tl = malloc(sizeof *tl);
+    Statement* st = malloc(sizeof *st);
+    if (!tl || !st) printf("Error: not enough memory to parse statement\n");
+    else if (!lex(sql, tl, err, sizeof err) || !parse_statement(tl, st, err, sizeof err))
+        printf("Error: %s\n", err);
+    else execute_statement(db, st);
+    free(tl);
+    free(st);
+}
+
+static bool starts_comment(int c, bool* block) {
+    if (c != '-' && c != '/') return false;
+    int next = getchar();
+    if (c == '-' && next == '-') { *block = false; return true; }
+    if (c == '/' && next == '*') { *block = true; return true; }
+    if (next != EOF) ungetc(next, stdin);
+    return false;
+}
+
+static bool run_meta_command(Database* db) {
+    char line[4096] = ".";
+    if (fgets(line + 1, sizeof line - 1, stdin) && !strchr(line, '\n') && !feof(stdin)) {
+        int c;
+        while ((c = getchar()) != EOF && c != '\n') {}
+        printf("Error: meta command too long\n");
+        return true;
     }
-    return !in_str && last == ';';
+    return handle_meta(db, line);
 }
 
 int main(int argc, char** argv) {
     const char* file = argc > 1 ? argv[1] : "minisql.db";
     Database* db = db_open(file);
+    if (!db) return EXIT_FAILURE;
     bool tty = isatty(STDIN_FILENO);
 
     if (tty) printf("MiniSQL - a small SQLite-style database engine.\nDatabase: %s   (type .help for help)\n", file);
 
-    char line[LINE_MAX_LEN];
-    char buf[LINE_MAX_LEN * 4]; buf[0] = '\0';
+    char sql[STATEMENT_CAPACITY];
+    size_t length = 0;
+    int quote = 0;
+    bool overflow = false;
+    bool line_start = true, prompt = true;
+    bool line_comment = false, block_comment = false, block_star = false;
 
     for (;;) {
-        if (tty) { printf(buf[0] ? "   ...> " : "minisql> "); fflush(stdout); }
-        if (!fgets(line, sizeof line, stdin)) break;
-
-        if (!buf[0]) {                      /* meta commands only at statement start */
-            const char* p = line; while (isspace((unsigned char)*p)) p++;
-            if (*p == '.') { if (!handle_meta(db, line)) break; continue; }
-            if (*p == '\0') continue;
+        if (tty && prompt) {
+            printf(length || block_comment ? "   ...> " : "minisql> ");
+            fflush(stdout);
         }
-        if (strlen(buf) + strlen(line) >= sizeof buf) { printf("Error: statement too long\n"); buf[0] = '\0'; continue; }
-        strcat(buf, line);
-        if (!statement_complete(buf)) continue;
+        int c = getchar();
+        if (c == EOF) break;
+        prompt = c == '\n';
+        if (block_comment) {
+            if (block_star && c == '/') block_comment = false;
+            block_star = c == '*';
+            line_start = c == '\n';
+            continue;
+        }
+        if (line_comment) {
+            if (c != '\n') continue;
+            line_comment = false;
+        }
+        if (line_start && !length && c == '.') {
+            if (!run_meta_command(db)) break;
+            prompt = true;
+            continue;
+        }
+        if (c == '\n') line_start = true;
+        else if (!isspace(c)) line_start = false;
 
-        char err[128] = "";
-        TokenList* tl = malloc(sizeof *tl);
-        Statement* st = malloc(sizeof *st);
-        if (!lex(buf, tl, err, sizeof err) || !parse_statement(tl, st, err, sizeof err)) printf("Error: %s\n", err);
-        else execute_statement(db, st);
-        free(tl); free(st);
-        buf[0] = '\0';
+        if (!quote) {
+            bool block;
+            if (starts_comment(c, &block)) {
+                block_comment = block;
+                block_star = false;
+                line_comment = !block;
+                c = ' ';
+            } else if (c == ';') {
+                run_statement(db, sql, length, overflow);
+                length = 0;
+                overflow = false;
+                continue;
+            } else if (c == '\'' || c == '"') quote = c;
+            else if (c == '[') quote = ']';
+        } else if (c == quote) quote = 0;    /* doubled quotes reopen immediately */
+
+        if (!length && isspace(c)) continue;
+        if (length < sizeof sql - 1) sql[length++] = (char)c;
+        else if (!overflow) {
+            printf("Error: statement too long\n");
+            overflow = true;
+        }
     }
+    run_statement(db, sql, length, overflow);
     db_close(db);
     return 0;
 }

@@ -1,0 +1,67 @@
+Table 'query data' created.
+1 row inserted.
+1 row inserted.
+1 row inserted.
+1 row inserted.
+1 row inserted.
+label; text
+--------
+negative
+maximum
+(2 rows)
+grp
+--------
+BB
+AA
+(2 rows)
+grp
+--------
+AA
+BB
+CC
+(3 rows)
+id
+--------
+-9223372036854775808
+-2
+3
+(3 rows)
+id
+--------
+-9223372036854775808
+-2
+(2 rows)
+COUNT(*)
+--------
+5
+id
+--------
+0
+(1 row)
+id
+--------
+(0 rows)
+Error: ORDER BY position is outside the result columns
+Error: LIMIT expects an integer
+Table 'ids' created.
+1 row inserted.
+1 row inserted.
+id
+--------
+3
+-2
+(2 rows)
+Transaction started.
+2 rows updated.
+2 rows deleted.
+id
+--------
+-2
+3
+9223372036854775807
+(3 rows)
+Transaction rolled back.
+label; text
+--------
+it's; -- text /* too */
+(1 row)

@@ -26,28 +26,32 @@ bool lex(const char* s, TokenList* out, char* err, size_t errlen) {
             size_t n = 0;
             while ((isalnum((unsigned char)s[i]) || s[i] == '_') && n < MAX_TEXT_LEN) t->text[n++] = s[i++];
             t->type = TK_IDENT;
-        } else if (isdigit((unsigned char)c) || (c == '-' && isdigit((unsigned char)s[i + 1]))) {
-            char buf[32]; size_t n = 0;
-            buf[n++] = s[i++];
-            while (isdigit((unsigned char)s[i]) && n < sizeof buf - 1) buf[n++] = s[i++];
-            buf[n] = '\0';
+        } else if (isdigit((unsigned char)c) ||
+                   ((c == '-' || c == '+') && isdigit((unsigned char)s[i + 1]))) {
+            char* end;
             errno = 0;
-            t->ival = strtoll(buf, NULL, 10);
+            t->ival = strtoll(s + i, &end, 10);
             if (errno) { seterr(err, errlen, "integer out of range"); return false; }
+            i = (size_t)(end - s);
             t->type = TK_INT;
-        } else if (c == '\'') {
+        } else if (c == '\'' || c == '"' || c == '[') {
+            char close = c == '[' ? ']' : c;
             i++;
             size_t n = 0;
             for (;;) {
-                if (s[i] == '\0') { seterr(err, errlen, "unterminated string literal"); return false; }
-                if (s[i] == '\'') {
-                    if (s[i + 1] == '\'') { if (n < MAX_TEXT_LEN) t->text[n++] = '\''; i += 2; continue; }
-                    i++; break;                     /* closing quote */
+                if (s[i] == '\0') {
+                    seterr(err, errlen, c == '\'' ? "unterminated string literal" : "unterminated identifier");
+                    return false;
                 }
-                if (n < MAX_TEXT_LEN) t->text[n++] = s[i];
+                if (s[i] == close) {
+                    if (c == '[' || s[i + 1] != close) { i++; break; }
+                    i++;                            /* keep one of the doubled delimiters */
+                }
+                if (n == MAX_TEXT_LEN) { seterr(err, errlen, "quoted value too long"); return false; }
+                t->text[n++] = s[i];
                 i++;
             }
-            t->type = TK_STRING;
+            t->type = c == '\'' ? TK_STRING : TK_QUOTED_IDENT;
         } else {
             i++;
             switch (c) {
@@ -57,7 +61,7 @@ bool lex(const char* s, TokenList* out, char* err, size_t errlen) {
                 case ';': t->type = TK_SEMI;   break;
                 case '*': t->type = TK_STAR;   break;
                 case '.': t->type = TK_DOT;    break;
-                case '=': t->type = TK_EQ;     break;
+                case '=': if (s[i] == '=') i++; t->type = TK_EQ; break;
                 case '!': if (s[i] == '=') { i++; t->type = TK_NE; break; }
                           seterr(err, errlen, "unexpected character '!'"); return false;
                 case '<': if (s[i] == '=') { i++; t->type = TK_LE; }

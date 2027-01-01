@@ -6,7 +6,7 @@
 
 /* ================= Lexer ================= */
 typedef enum {
-    TK_EOF, TK_IDENT, TK_INT, TK_STRING,
+    TK_EOF, TK_IDENT, TK_QUOTED_IDENT, TK_INT, TK_STRING,
     TK_LPAREN, TK_RPAREN, TK_COMMA, TK_SEMI, TK_STAR, TK_DOT,
     TK_EQ, TK_NE, TK_LT, TK_GT, TK_LE, TK_GE, TK_ERROR
 } TokenType;
@@ -39,6 +39,17 @@ typedef enum { OP_EQ, OP_NE, OP_LT, OP_GT, OP_LE, OP_GE } CmpOp;
 typedef struct { ColRef left; CmpOp op; Value rhs; } Condition;
 
 #define MAX_CONDS 8
+#define MAX_WHERE_NODES (MAX_CONDS * 2 - 1)
+#define MAX_RESULT_COLUMNS (MAX_COLUMNS * 2)
+
+typedef enum { WHERE_CMP, WHERE_AND, WHERE_OR } WhereOp;
+typedef struct { WhereOp op; int left, right; } WhereNode;
+
+typedef struct {
+    ColRef column;
+    int64_t position;                   /* 1-based SELECT column, or 0 for a name */
+    bool descending;
+} OrderTerm;
 
 typedef enum {
     ST_CREATE, ST_INSERT, ST_SELECT, ST_UPDATE, ST_DELETE,
@@ -60,20 +71,29 @@ typedef struct {
     /* SELECT */
     bool       select_star;
     bool       select_count;          /* SELECT COUNT(*) */
-    ColRef     select_cols[MAX_COLUMNS * 2];
+    bool       select_distinct;
+    ColRef     select_cols[MAX_RESULT_COLUMNS];
     uint32_t   nselect;
     bool       has_join;
     char       join_table[MAX_NAME_LEN];
     ColRef     on_left, on_right;
+    OrderTerm  order[MAX_RESULT_COLUMNS];
+    uint32_t   norder;
+    bool       has_limit;
+    int64_t    limit;
+    uint64_t   offset;
 
     /* UPDATE */
     char       set_cols[MAX_COLUMNS][MAX_COL_NAME_LEN];
     Value      set_vals[MAX_COLUMNS];
     uint32_t   nsets;
 
-    /* WHERE (conditions joined by AND) */
+    /* WHERE expression tree. Comparison nodes index conds through left. */
     Condition  conds[MAX_CONDS];
     uint32_t   nconds;
+    WhereNode  where_nodes[MAX_WHERE_NODES];
+    int        nwhere;
+    int        where_root;
 } Statement;
 
 bool parse_statement(TokenList* tl, Statement* st, char* err, size_t errlen);

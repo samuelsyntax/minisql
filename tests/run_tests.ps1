@@ -43,6 +43,17 @@ try {
     }
 
     Write-Output "PASS: SQL demo ran (see $demoOutputPath)"
+
+    $queryOutput = Get-Content -Raw -Path tests/query_features.sql | & (Join-Path $projectRoot 'minisql.exe') $databasePath
+    if ($LASTEXITCODE -ne 0) {
+        throw "The query feature script failed with exit code $LASTEXITCODE."
+    }
+    $expected = (Get-Content -Path tests/query_features.out) -join "`n"
+    $actual = $queryOutput -join "`n"
+    if ($actual -cne $expected) {
+        throw "Query feature output differed from tests/query_features.out."
+    }
+    Write-Output 'PASS: query features'
 }
 finally {
     foreach ($path in @($databasePath, $journalPath)) {
